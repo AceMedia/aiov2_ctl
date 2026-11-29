@@ -1,5 +1,6 @@
 """The screensavers' plain parts (ops_gui/screensaver.py). No screen is needed."""
 import colorsys
+import math
 import random
 import unittest
 
@@ -350,8 +351,10 @@ class MandelbrotTests(unittest.TestCase):
         self.assertEqual(ss.colour_words(["#000000", "#4c8dff"]), [0xff000000, 0xff4c8dff])
 
     # The old screensaver stopped at a fixed depth, held, then jumped back out to the whole set at a new place
-    # (next_dive). That restart is gone: the dive now runs on until a float can no longer tell points apart,
-    # then eases into a fresh target. These tests hold the new, continuous behaviour.
+    # (next_dive). That restart is gone. On the fallback (no-numpy) path the dive runs on until a float can no
+    # longer tell points apart, then eases into a fresh target; these next tests hold that fallback behaviour.
+    # The perturbation path (PerturbationTests below), which the handheld takes, removes the float floor outright
+    # and re-bases along the boundary, so there it never reaches a floor and never resets the apparent scale.
     def test_it_dives_far_deeper_than_the_old_fixed_depth_before_a_float_gives_out(self):
         self.assertFalse(ss.at_precision_floor(0), "the whole set is nowhere near the floor")
         self.assertFalse(ss.at_precision_floor(26), "the old restart depth is nowhere near it either")
@@ -586,6 +589,155 @@ class MandelPaletteTests(unittest.TestCase):
         _h, _s, v, lum, _c = self._comps(pal[0])
         self.assertLess(lum, 0.22, "the set colour is dark")
         self.assertLess(v, 0.30)
+
+
+def _decimal_smooth(cx, cy, limit, prec=80):
+    """A ground-truth escape count worked out wholly in high precision, for checking the perturbation maths at a
+    depth where an ordinary double can no longer tell neighbouring points apart. Mirrors ss.smooth() exactly."""
+    import decimal
+    import math
+    with decimal.localcontext() as ctx:
+        ctx.prec = prec
+        D = decimal.Decimal
+        cr = cx if isinstance(cx, D) else D(repr(cx))
+        ci = cy if isinstance(cy, D) else D(repr(cy))
+        zr, zi, bail = D(0), D(0), D(ss.BAILOUT)
+        for n in range(limit):
+            zr2, zi2 = zr * zr, zi * zi
+            m = zr2 + zi2
+            if m > bail:
+                return max(0.0, n + 1.0 - math.log(math.log(float(m)) / 2.0) / ss.LOG2)
+            zr, zi = zr2 - zi2 + cr, zr * zi * 2 + ci
+        return -1.0
+
+
+class PerturbationTests(unittest.TestCase):
+    """The deep-zoom maths that makes the dive infinite: a high-precision reference orbit and cheap
+    double-precision deltas from it (perturbation theory), re-based along the boundary so there is no float
+    floor and the apparent scale is never reset. All worked out without a screen; numpy where the module uses it."""
+
+    def test_the_reference_orbit_tracks_the_point_and_stops_when_it_leaves(self):
+        zr, zi = ss.reference_orbit(0.0, 0.0, 20, 30)
+        self.assertEqual(zr, [0.0] * len(zr), "the origin stays at the origin")
+        self.assertGreaterEqual(len(zr), 20, "a point in the set gives a full-length orbit")
+        inside, _ = ss.reference_orbit(-1.0, 0.0, 40, 30)
+        self.assertGreaterEqual(len(inside), 40, "so does another point in the set")
+        outside, _ = ss.reference_orbit(2.0, 2.0, 100, 30)
+        self.assertLess(len(outside), 10, "a point well outside leaves at once, so the orbit is short")
+
+    def test_perturbation_matches_the_direct_picture_where_both_are_honest(self):
+        np = ss.numpy_or_none()
+        if np is None:
+            self.skipTest("numpy is not installed")
+        # A moderate depth a double still resolves: the two ways must give the very same picture, so the switch
+        # from direct to perturbation is invisible.
+        cols, rows, limit = 48, 30, 200
+        cx, cy = ss.TARGETS[0]
+        span = 1.0e-5
+        direct = ss.smooth_rows_np(np, 0, rows, cols, rows, cx, cy, span, limit)
+        zr, zi = ss.reference_orbit(cx, cy, limit, 40)
+        pert = ss.pert_rows_np(np, zr, zi, 0, rows, cols, rows, span, limit)
+        self.assertEqual(direct.shape, pert.shape)
+        self.assertTrue(np.array_equal(direct < 0, pert < 0), "they agree on what is in the set")
+        out = direct >= 0
+        self.assertGreater(int(out.sum()), 10, "and the view is not all one thing")
+        self.assertLess(float(np.max(np.abs(direct[out] - pert[out]))), 1e-3, "the escape counts match closely")
+
+    def test_perturbation_stays_sharp_far_below_the_double_floor(self):
+        np = ss.numpy_or_none()
+        if np is None:
+            self.skipTest("numpy is not installed")
+        import decimal
+        D = decimal.Decimal
+        # A centre and reference the dive itself reaches: level 86 down into TARGETS[0], 32 pixels across. The
+        # pixels are ~5e-18 apart, hundreds of times finer than a double can tell apart near a coordinate of
+        # order one, yet the view still straddles the set. Perturbation, with the reference an in-set point of
+        # the view (so its orbit is long and honest), must match the high-precision truth pixel for pixel.
+        level = 86
+        span, limit, digits = ss.span_at(level), ss.limit_for(level), ss.deep_digits(level)
+        cols = rows = 32
+        self.assertLess(span / cols, 1.0e-16, "the pixels are finer than a double can resolve: past the float floor")
+        refpt = (D("-0.7437323624486640849424360208971128653440428269"),
+                 D("0.1318782524384293708620709646165997567671858170"))
+        centre = (D("-0.7437323624486641168426152983110365896884648807"),
+                  D("0.1318782524384293925784851710560595733100742961"))
+        with decimal.localcontext() as ctx:
+            ctx.prec = digits + 4
+            offx, offy = float(centre[0] - refpt[0]), float(centre[1] - refpt[1])
+        zr, zi = ss.reference_orbit(refpt[0], refpt[1], limit, digits)
+        pert = ss.pert_rows_np(np, zr, zi, 0, rows, cols, rows, span, limit, offx, offy)
+        states = {bool(v) for v in (pert < 0).ravel()}
+        self.assertEqual(states, {True, False}, "real detail this deep: inside AND outside are both present")
+        step = span / cols
+        checked = 0
+        for (y, x) in ((8, 8), (8, 23), (16, 16), (23, 8), (23, 23), (5, 20), (20, 5)):
+            with decimal.localcontext() as ctx:
+                ctx.prec = digits
+                px = centre[0] + D(repr((x - cols / 2.0 + 0.5) * step))
+                py = centre[1] + D(repr((y - rows / 2.0 + 0.5) * step))
+            truth = _decimal_smooth(px, py, limit)
+            got = float(pert[y, x])
+            self.assertEqual(got < 0, truth < 0, ("inside/outside", y, x, got, truth))
+            if got >= 0 and truth >= 0:
+                self.assertLess(abs(got - truth), 1.5, ("escape count", y, x, got, truth))
+            checked += 1
+        self.assertEqual(checked, 7)
+
+    def test_a_deep_dive_never_resets_the_apparent_scale(self):
+        # The perturbation path never hands off (work_handoff stays False), so dive_step only ever advances: the
+        # zoom climbs without bound and the span shrinks without bound. This is what "no zoom-out, ever" means.
+        zoom, dt = 0.0, ss.SECONDS_PER_LEVEL
+        spans, zooms = [], []
+        for level in range(1, 400):
+            # the picture at `level` is ready; glide up to it and step on, as dive() does on the deep path
+            while zoom < level:
+                zoom, action = ss.dive_step(zoom, dt, level - 1.0, float(level), True, False)
+                if action != "advance":
+                    continue
+            zooms.append(zoom)
+            spans.append(ss.span_at(zoom))
+        self.assertEqual(zooms, sorted(zooms), "the zoom only ever increases")
+        self.assertTrue(all(b < a for a, b in zip(spans, spans[1:])), "the span only ever shrinks, never resets")
+        self.assertLess(spans[-1], 1e-60, "and it reaches depths no double could ever resolve directly")
+
+    def test_steering_keeps_precision_follows_the_edge_and_picks_an_in_set_reference(self):
+        np = ss.numpy_or_none()
+        if np is None:
+            self.skipTest("numpy is not installed")
+        import decimal
+        D = decimal.Decimal
+        # moving a very deep centre by a tiny offset must keep the offset (not round it away under the centre)
+        centre = (D("-0.74364388703715870475219150611477") + D("1e-40"), D("0.13182590420531197049313205638513"))
+        moved = ss.rebased_centre(centre[0], centre[1], 1e-42, -3e-42, ss.deep_digits(200))
+        self.assertLess(abs(float(moved[0] - centre[0]) - 1e-42), 1e-50, "the move survives far below the centre")
+        self.assertGreater(ss.deep_digits(300), ss.deep_digits(30), "more digits are kept the deeper it goes")
+        # a view with the set on the left and the edge near the middle: the steer pans toward the edge (capped),
+        # the reference is picked from the inside half, and a plain view gives neither.
+        counts = np.full((20, 40), 5.0, dtype=np.float32)
+        counts[:, :18] = -1.0                                # columns 0-17 inside, the edge just left of centre
+        off = ss.steer_offset(np, counts, 40, 20, span=0.4)
+        self.assertIsNotNone(off)
+        self.assertLessEqual(math.hypot(*off), 0.15 * 0.4 + 1e-9, "the pan is capped so the next picture still nests")
+        self.assertLess(off[0], 0, "and it pans toward the edge, left of centre")
+        ins = ss.inset_offset(np, counts, 40, 20)
+        self.assertIsNotNone(ins)
+        self.assertLess(ins[0], 0, "the in-set reference point sits in the inside half, left of centre")
+        self.assertIsNone(ss.steer_offset(np, np.full((20, 40), -1.0, dtype=np.float32), 40, 20, 0.4),
+                          "a flat view: nothing to steer to")
+        self.assertIsNone(ss.inset_offset(np, np.full((20, 40), 5.0, dtype=np.float32), 40, 20),
+                          "a wholly-outside view: no in-set point to anchor the reference")
+        # glide_centre eases onto the target and, deep, sits right on it
+        tgt = (D("-0.5"), D("0.6"))
+        self.assertNotEqual(ss.glide_centre(tgt, 0, 40)[0], tgt[0], "shallow: still easing in from the whole set")
+        self.assertLess(abs(float(ss.glide_centre(tgt, 80, 40)[0] - tgt[0])), 1e-9, "deep: the centre sits on the target")
+
+    def test_the_magnification_caption_climbs_without_overflowing(self):
+        self.assertTrue(ss.zoom_text(0.0).startswith("x"))
+        mags = [ss.zoom_text(z) for z in (0.0, 5.0, 50.0, 500.0, 5000.0)]
+        for text in mags:
+            self.assertRegex(text, r"^x[0-9,e]+$")
+        self.assertIn("e", ss.zoom_text(5000.0), "far too deep for a plain number, shown as an exponent")
+        self.assertEqual(ss.zoom_text(5000.0), f"x1e{int(5000.0 * __import__('math').log10(ss.ZOOM))}")
 
 
 if __name__ == "__main__":

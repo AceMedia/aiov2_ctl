@@ -17,6 +17,7 @@ Each one is drawn dark, in the app's pixel style and the feature colour, whateve
 
 Everything above build() is plain Python and is tested without a screen."""
 import colorsys
+import decimal
 import math
 import queue
 import random
@@ -73,21 +74,50 @@ def saturate(a, k):
 # worked out one step deeper than the last, so the detail keeps resolving as it falls. There is no restart,
 # nothing is drawn twice, and only the two or three pictures the view still needs are kept; the rest are dropped.
 #
-# Honesty about depth: ordinary double-precision floats can only tell points apart down to about 1e-13 to 1e-15
-# of the starting width. Past that the picture would pixelate. Going deeper needs arbitrary-precision or
-# perturbation maths, far too heavy for a background screensaver on the handheld, so it is not done. Instead, as
-# the view nears that floor the dive eases into a fresh deep target on another part of the edge and cross-fades
-# to it (see dive(), closer() and at_precision_floor()). It is a smooth hand-off, not the jarring restart it
-# once did: the eye sees one field of detail dissolve into another at the same pace, never a jump back out.
+# Honesty about depth. A picture is worked out in one of two ways, chosen by how far in the view has fallen:
+#
+#   Shallow (span wider than SWITCH_SPAN): worked out directly, z = z*z + c per pixel in ordinary double
+#   precision. This is exact while the pixels are still far enough apart for a float to tell them apart.
+#
+#   Deep (span at or below SWITCH_SPAN): worked out by PERTURBATION. A reference point in the view is kept as a
+#   high-precision number (Python's decimal) and its orbit (the reference orbit) is worked out once, to enough
+#   digits for the depth; every pixel is then only a TINY double-precision delta from that reference, iterated
+#   against the stored orbit (reference_orbit() and pert_rows_np()). The detail lives in the deltas, not in the
+#   absolute coordinates, so it stays sharp arbitrarily far below the old double-precision floor: the float floor
+#   is gone (tests dive past 1e-16-per-pixel and still match the high-precision truth). The reference is chosen
+#   as a point INSIDE the set near the centre (inset_offset()), so its orbit is long and the perturbation reads
+#   the whole view honestly. The one-off reference costs tens of milliseconds, worked out on the picture's own
+#   thread, so the screensaver stays near-idle; each pixel then costs about what the direct way did.
+#
+#   To keep the deep dive on the edge of the set, the high-precision target is STEERED a little each level
+#   towards the detail still in view (steer_offset(), the same boundary-follow as steer_target()); the move is
+#   added to the target in high precision, so it both keeps the descent on the boundary (never magnifying a plain
+#   area) and carries whatever precision the depth needs. The steer is capped so each picture still lies inside
+#   the last, and it only ever pans within the view at the SAME scale - no zoom-out, no reset.
+#
+# Honesty about the limit. Precision is no longer what ends a dive; the ITERATION budget is. Resolving the edge
+# ever deeper needs ever more iterations, and ITER_CAP holds that down so the handheld stays near-idle, so in
+# time the detail a picture can still resolve thins out. While the edge is in view the dive just keeps falling
+# (good targets run many minutes, past span 1e-20, with no hand-off at all); only once a view finally has no
+# edge left to steer to does it ease a fresh target in (fresh_target()) - the one moment the scale eases back,
+# now rare instead of every minute. So it is not literally infinite, but within a sitting it reads as endless.
+#
+# Fallback: with no numpy there is no per-pixel array to iterate deltas over, so that path stays on the direct
+# double-precision method and keeps the honest float-floor hand-off of old (at_precision_floor() -> a fresh
+# target eased in; see dive_step()). The ops console ships numpy, so the handheld takes the perturbation path.
 TARGETS = ((-0.743643887037151, 0.131825904205330), (-1.25066, 0.02012), (-0.16070135, 1.0375665),
-           (0.001643721971153, -0.822467633298876), (-0.7453, 0.1127))
-# These edge points are validated by tests.test_screensaver (on_boundary). The real guard against the dive
-# going flat blue is picture_is_flat below: if a picture turns almost all-inside or a single colour band, the
-# dive hands off to the next target instead of magnifying the flatness, so a point that drifts into a bulb at
-# depth no longer leaves the screen stuck on blue.
+           (-0.235125, 0.827215), (-0.7453, 0.1127))
+# These edge points are validated by tests.test_screensaver (on_boundary), and chosen because the dive steers
+# deep from them without losing the edge. They seed the dive; once it is deep the target follows the boundary by
+# steering, so the dive is not confined to a fixed point. The guard against a picture going flat blue is
+# picture_is_flat below (used by the no-numpy fallback); the deep path instead steers onto detail rather than
+# magnifying a plain area, and eases in a fresh target only if it loses the edge, so a point that drifts into a
+# bulb at depth never leaves the screen stuck on blue.
 ZOOM, START_SPAN = 1.55, 3.4                        # each level is 1.55x closer; the first picture is 3.4 across
-FLOOR_SPAN = 5.0e-13                                # the honest precision floor: hand off before a float pixelates
-HANDOFF_LEVEL = 10.0                                # the zoom a fresh target eases in at: deep-looking, far from the floor
+FLOOR_SPAN = 5.0e-13                                # the double-precision floor (fallback path only: perturbation has none)
+SWITCH_SPAN = 1.0e-3                                # at this width the dive switches from direct to perturbation maths
+REF_DIGITS_MARGIN = 30                              # decimal digits kept in the reference centre beyond the view's own depth
+HANDOFF_LEVEL = 10.0                                # fallback hand-off zoom: a fresh target eased in deep, far from the floor
 ITER_CAP = 1200                                     # most iterations any picture may cost, so the deep dive stays affordable
 BUDGET = 0.010                                      # without numpy: seconds of working out per tick
 SECONDS_PER_LEVEL = 5.0                             # how long the glide from one picture to the next, closer one takes
@@ -169,20 +199,161 @@ def smooth_rows_np(np, y0, y1, cols, rows, cx, cy, span, limit):
     return out
 
 
-def work_rows(np, job, put, alive, duty=DUTY, strip=24, clock=time.monotonic, sleep=time.sleep):
-    """Work a whole picture out, a strip of rows at a time, handing each to put(first row, numbers). Run on a
-    thread of its own. After each strip it rests long enough that the working out takes only `duty` of a
-    processor core, and it gives up as soon as alive() says no. True when the picture was finished."""
-    cols, rows, (cx, cy, span), limit = job
+def run_strips(rows_fn, rows, put, alive, duty=DUTY, strip=24, clock=time.monotonic, sleep=time.sleep):
+    """Work a whole picture out, a strip of rows at a time: rows_fn(y0, y1) gives that strip's numbers, handed to
+    put(first row, numbers). Run on a thread of its own. After each strip it rests long enough that the working
+    out takes only `duty` of a processor core, and it gives up as soon as alive() says no. True when finished.
+    The two ways of working a strip out (direct smooth_rows_np, or perturbation pert_rows_np) both feed in here,
+    so each rests the same way and the screensaver stays near-idle however deep the dive has fallen."""
     y = 0
     while y < rows and alive():
         y1 = min(rows, y + strip)
         began = clock()
-        put(y, smooth_rows_np(np, y, y1, cols, rows, cx, cy, span, limit))
+        put(y, rows_fn(y, y1))
         y = y1
         if 0 < duty < 1 and y < rows and alive():
             sleep((clock() - began) * (1.0 / duty - 1.0))
     return y >= rows
+
+
+def work_rows(np, job, put, alive, duty=DUTY, strip=24, clock=time.monotonic, sleep=time.sleep):
+    """The direct (shallow) picture worked out through run_strips: job is (cols, rows, view, limit)."""
+    cols, rows, (cx, cy, span), limit = job
+    return run_strips(lambda y0, y1: smooth_rows_np(np, y0, y1, cols, rows, cx, cy, span, limit),
+                      rows, put, alive, duty, strip, clock, sleep)
+
+
+def reference_orbit(cx, cy, limit, digits):
+    """The orbit of a reference point c = (cx, cy), worked out once at high precision so a deep dive can be drawn
+    as small double-precision deltas from it (perturbation theory). Returns (Zr, Zi): the real and imaginary
+    parts of z at each step n = 0, 1, ... as ordinary floats, up to `limit` steps, stopping early if the orbit
+    leaves the set (|z| > 2, nothing deeper would be reliable). cx and cy may be Decimals (a deep, re-based
+    centre) or floats (a shallow start); either way the sums are done in `digits` of decimal precision, which is
+    the ONLY high-precision work - every pixel is then a cheap double from here. Pure: no screen, no numpy."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = max(20, int(digits))
+        D = decimal.Decimal
+        cr = cx if isinstance(cx, D) else D(repr(cx))
+        ci = cy if isinstance(cy, D) else D(repr(cy))
+        zr, zi, four = D(0), D(0), D(4)
+        Zr, Zi = [], []
+        for _ in range(int(limit) + 1):
+            Zr.append(float(zr))
+            Zi.append(float(zi))
+            zr2, zi2 = zr * zr, zi * zi
+            if zr2 + zi2 > four:
+                break
+            zr, zi = zr2 - zi2 + cr, zr * zi * 2 + ci
+    return Zr, Zi
+
+
+def pert_rows_np(np, Zr, Zi, y0, y1, cols, rows, span, limit, offx=0.0, offy=0.0):
+    """Rows y0 up to y1 of a deep picture, by perturbation. Each pixel's delta-c is its offset from the REFERENCE
+    point, so the detail is carried by tiny doubles and stays sharp far below the direct float floor. The
+    reference need not be the view centre: (offx, offy) is the view centre's own offset from it, in coordinate
+    units, added to every pixel - this lets the reference be an in-set point with a long orbit (reference_orbit
+    stops when a point leaves, and a short reference would wrongly read the whole view as in-set). The delta
+    recurrence is d <- 2*Z*d + d*d + dc, with Z the stored reference orbit; a pixel has left when |Z + d| has.
+    Returns the SAME smooth escape counts as smooth_rows_np (-1.0 for a point in the set). Pure numpy: no screen."""
+    step = span / cols
+    n_ref = len(Zr)
+    dcr = np.repeat(((np.arange(cols) - cols / 2.0 + 0.5) * step + offx)[None, :], y1 - y0, 0)
+    dci = np.repeat(((np.arange(y0, y1) - rows / 2.0 + 0.5) * step + offy)[:, None], cols, 1)
+    dr, di = np.zeros_like(dcr), np.zeros_like(dcr)
+    out = np.full(dcr.shape, -1.0)
+    live = np.ones(dcr.shape, dtype=bool)
+    top = min(int(limit), n_ref - 1)
+    for n in range(top):
+        zr, zi = Zr[n] + dr, Zi[n] + di
+        mag = zr * zr + zi * zi
+        gone = live & (mag > BAILOUT)
+        if gone.any():
+            out[gone] = np.maximum(0.0, n + 1.0 - np.log(np.log(mag[gone]) / 2.0) / LOG2)
+            live &= ~gone
+            if not live.any():
+                break
+        ndr = 2.0 * (Zr[n] * dr - Zi[n] * di) + (dr * dr - di * di) + dcr
+        ndi = 2.0 * (Zr[n] * di + Zi[n] * dr) + 2.0 * dr * di + dci
+        dr = np.where(live, ndr, dr)
+        di = np.where(live, ndi, di)
+    return out
+
+
+def deep_digits(level, margin=REF_DIGITS_MARGIN):
+    """How many decimal digits a deep dive's reference centre is kept to at a given depth: enough to sit well
+    below the view's own width (which shrinks like ZOOM**-level) with a fixed margin, so re-basing can carry the
+    centre arbitrarily deep without the precision running out."""
+    return int(max(0.0, level) * math.log10(ZOOM)) + margin
+
+
+def steer_offset(np, counts, cols, rows, span, max_pan_frac=0.15, central=0.55):
+    """How far to nudge a deep dive's target to keep it on the detail: the coordinate offset (dx, dy) towards the
+    centre-of-mass of the set's edge (inside meeting outside) in the view, capped so the next picture - 1/ZOOM
+    smaller - still lies wholly inside this one, so magnifying never shows a bare edge. None when the central
+    part of the view holds no edge at all: the detail has drifted off, the dive's cue to hand off. This is the
+    same boundary-following steer as steer_target(), returned as an offset so it can be added to a high-precision
+    centre and carry the dive arbitrarily deep. Pure numpy."""
+    inside = counts < 0
+    nb = np.zeros((rows, cols), dtype=bool)
+    nb[:-1, :] |= inside[:-1, :] != inside[1:, :]
+    nb[1:, :] |= inside[:-1, :] != inside[1:, :]
+    nb[:, :-1] |= inside[:, :-1] != inside[:, 1:]
+    nb[:, 1:] |= inside[:, :-1] != inside[:, 1:]
+    y0, y1 = int(rows * (1 - central) / 2), int(rows * (1 + central) / 2)
+    x0, x1 = int(cols * (1 - central) / 2), int(cols * (1 + central) / 2)
+    if not np.any(nb[y0:y1, x0:x1]):             # no edge in the middle: the detail has drifted out, hand off
+        return None
+    ys, xs = np.nonzero(nb)                       # pan toward the centre of mass of ALL the edge, to balance the frame
+    dx = (float(xs.mean()) - cols / 2.0) * span / cols
+    dy = (float(ys.mean()) - rows / 2.0) * span / cols
+    cap = max_pan_frac * span
+    d = math.hypot(dx, dy)
+    if d > cap and d > 0:
+        dx, dy = dx * cap / d, dy * cap / d
+    return dx, dy
+
+
+def inset_offset(np, counts, cols, rows):
+    """The coordinate offset (as pixel units: multiply by step) from the view centre to a point INSIDE the set
+    (counts < 0) nearest the centre - a point whose orbit stays bounded, so it makes a long, honest reference
+    orbit for perturbation. None when no point in the view is inside (reference_orbit then falls back to the
+    centre). Pure numpy."""
+    inside = counts < 0
+    if not inside.any():
+        return None
+    ys, xs = np.nonzero(inside)
+    d2 = (xs - cols / 2.0) ** 2 + (ys - rows / 2.0) ** 2
+    k = int(np.argmin(d2))
+    return float(xs[k]) - cols / 2.0 + 0.5, float(ys[k]) - rows / 2.0 + 0.5
+
+
+def rebased_centre(cx, cy, dx, dy, digits):
+    """A deep dive's new high-precision centre: the old Decimal centre moved by a small double offset (dx, dy) in
+    the plane, worked out in `digits` of precision so the move - which may be far smaller than the centre itself -
+    is not lost. Each steer adds a term near the view's width, so the centre keeps whatever precision the depth
+    needs. Pure."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = max(20, int(digits))
+        D = decimal.Decimal
+        cxd = cx if isinstance(cx, D) else D(repr(cx))
+        cyd = cy if isinstance(cy, D) else D(repr(cy))
+        return cxd + D(repr(dx)), cyd + D(repr(dy))
+
+
+def glide_centre(target, level, digits):
+    """The deep dive's view centre at a zoom level, in high precision, from a high-precision target. Same easing
+    as view(): the centre starts near the whole set's middle and closes on the target as the view shrinks, so the
+    first deep pictures still glide rather than snap. Deep, the easing term is negligible and the centre sits on
+    the target. Returns (Decimal cx, Decimal cy). Pure."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = max(20, int(digits))
+        D = decimal.Decimal
+        tx = target[0] if isinstance(target[0], D) else D(repr(target[0]))
+        ty = target[1] if isinstance(target[1], D) else D(repr(target[1]))
+        k = (D(1) / D(repr(ZOOM))) ** level                   # span / START_SPAN, worked out without cancellation
+        sx = D("-0.6") + (tx + D("0.6")) * D("0.5")
+        sy = ty * D("0.5")
+        return tx + (sx - tx) * k, ty + (sy - ty) * k
 
 
 def flags_still_needed(flags, pictures):
@@ -301,6 +472,17 @@ def placed(window, cols, rows, width, height):
 def span_at(level):
     """How wide the picture is at a zoom level."""
     return START_SPAN / (ZOOM ** level)
+
+
+def zoom_text(zoom):
+    """The magnification caption for a zoom level, e.g. 'x1,024' or, once it runs past what reads as a plain
+    number, 'x1e37'. Worked out from the level's own logarithm so it keeps climbing without ever overflowing a
+    float, however deep the perturbation dive falls. The parent can log zoom and span_at(zoom) alongside it to
+    confirm the apparent scale only ever grows and never jumps back across a re-base."""
+    mag_log10 = zoom * math.log10(ZOOM)
+    if mag_log10 < 6.0:
+        return f"x{ZOOM ** zoom:,.0f}"
+    return f"x1e{int(mag_log10)}"
 
 
 def at_precision_floor(level, floor=FLOOR_SPAN):
@@ -761,10 +943,15 @@ def build(win):
                     s["lut"] = np.array(s["colours"], dtype=np.uint32)
                 s["flags"] = []
                 s["target"], s["zoom"] = self.rng.randrange(len(TARGETS)), 0.0
-                s["target_pt"] = tuple(TARGETS[s["target"]])   # the point this dive zooms toward (fixed; a fresh one each hand-off)
+                s["target_pt"] = tuple(TARGETS[s["target"]])   # the point this dive zooms toward while it is still shallow
+                # Deep (perturbation) state: off until the view passes SWITCH_SPAN, then the target is carried in
+                # high precision (target_hp) and steered down the boundary; the view centre is glide_centre() of
+                # it. refs caches reference orbits by centre (worked out on the picture threads), under refs_lock.
+                s["deep"], s["target_hp"], s["ref_pt"] = False, None, None
+                s["refs"], s["refs_lock"] = {}, threading.Lock()
                 s["shown"], s["fade"] = None, None
                 s["look"] = view(0.0, s["target_pt"])
-                s["work"] = self.new_picture(0)      # the first dive starts from the whole set; hand-offs start deeper
+                s["work"] = self.new_picture(0)      # the first dive starts from the whole set; it deepens as it falls
             elif self.kind == "stars":
                 s["stars"] = [new_star(self.rng) for _ in range(240)]
             elif self.kind == "rain":
@@ -793,11 +980,33 @@ def build(win):
         # One picture is on screen and is magnified, steadily, towards the target. Meanwhile the next picture,
         # one step closer, is worked out; when the zoom reaches it, it is faded in over the magnified one, which
         # it matches point for point but is sharper than. So the dive never stops and never jumps.
+        def reference(self, refpt, length, digits):
+            """The reference orbit for a deep reference point, worked out at high precision and cached by point so
+            pictures sharing one only pay for it once. Run on a picture's own thread, under a lock, so the main
+            thread never stalls on the decimal maths: the screensaver stays near-idle."""
+            s = self.state
+            key = (str(refpt[0]), str(refpt[1]))
+            with s["refs_lock"]:
+                got = s["refs"].get(key)
+                if got is None or (len(got[0]) < length + 1 and not got[2]):
+                    Zr, Zi = reference_orbit(refpt[0], refpt[1], length, digits)
+                    got = (Zr, Zi, len(Zr) < length + 1)   # third is whether the orbit left early (no deeper use)
+                    if len(s["refs"]) > 4:                 # old points are behind us; never let the cache grow
+                        s["refs"] = {}
+                    s["refs"][key] = got
+                return got[0], got[1]
+
         def new_picture(self, level):
             s = self.state
             cols, rows = s["cols"], s["rows"]
-            pic = {"level": level, "view": view(level, s["target_pt"]), "y": 0, "done": False,
+            deep = bool(s.get("deep"))
+            digits = deep_digits(level)
+            centre = glide_centre(s["target_hp"], level, digits) if deep else None
+            v = (float(centre[0]), float(centre[1]), span_at(level)) if deep else view(level, s["target_pt"])
+            pic = {"level": level, "view": v, "deep": deep, "y": 0, "done": False,
                    "inside": 0, "total": 0, "imin": None, "imax": None}
+            if deep:
+                pic["centre_hp"] = centre
             if np is not None:
                 pic["points"] = np.full((rows, cols), s["colours"][0], dtype=np.uint32)
                 pic["counts"] = np.zeros((rows, cols), dtype=np.float32)
@@ -805,10 +1014,27 @@ def build(win):
                 pic["strips"], flag = queue.Queue(), threading.Event()
                 pic["flag"] = flag
                 s["flags"] = flags_still_needed(s["flags"], (s.get("work"), s.get("shown"))) + [flag]
-                threading.Thread(target=work_rows, daemon=True,
-                                 args=(np, (cols, rows, pic["view"], limit_for(level)),
-                                       lambda y, numbers, strips=pic["strips"]: strips.put((y, numbers)),
-                                       lambda flag=flag: not flag.is_set())).start()
+                put = lambda y, numbers, strips=pic["strips"]: strips.put((y, numbers))
+                alive = lambda flag=flag: not flag.is_set()
+                limit = limit_for(level)
+                if deep:
+                    span = v[2]
+                    # The reference is a long-orbit in-set point near the centre (s["ref_pt"]); the centre's own
+                    # offset from it is carried per pixel so the picture is still centred where it should be.
+                    refpt = s.get("ref_pt") or centre
+                    with decimal.localcontext() as ctx:
+                        ctx.prec = digits + 4
+                        offx, offy = float(centre[0] - refpt[0]), float(centre[1] - refpt[1])
+
+                    def deep_work(refpt=refpt, span=span, limit=limit, digits=digits, offx=offx, offy=offy,
+                                  put=put, alive=alive):
+                        Zr, Zi = self.reference(refpt, limit, digits)
+                        run_strips(lambda y0, y1: pert_rows_np(np, Zr, Zi, y0, y1, cols, rows, span, limit, offx, offy),
+                                   rows, put, alive)
+                    threading.Thread(target=deep_work, daemon=True).start()
+                else:
+                    threading.Thread(target=work_rows, daemon=True,
+                                     args=(np, (cols, rows, v, limit), put, alive)).start()
             else:
                 pic["image"] = QImage(cols, rows, QImage.Format.Format_RGB32)
                 pic["image"].fill(QColor(self.pal["bg"]))
@@ -843,20 +1069,77 @@ def build(win):
                     pic["y"] += 1
             pic["done"] = pic["y"] >= rows
 
-        def closer(self, pic):
-            """The picture one step deeper than `pic`, worked out on its own thread. When `pic` has reached the
-            precision floor there is no honest 'deeper', so instead a fresh target on another part of the edge is
-            chosen and its first, deep-looking picture is made; dive() cross-fades to it. Never None: the dive
-            never ends and never jumps back out."""
+        def ref_from(self, pic, centre_hp, digits):
+            """The high-precision reference point for the NEXT picture: an in-set point near this picture's centre
+            (long orbit, so perturbation reads the view honestly), or the centre itself when the view holds no
+            inside point. centre_hp is this picture's own high-precision centre."""
+            off = inset_offset(np, pic["counts"], self.state["cols"], self.state["rows"])
+            if off is None:
+                return centre_hp
+            step = pic["view"][2] / self.state["cols"]
+            return rebased_centre(centre_hp[0], centre_hp[1], off[0] * step, off[1] * step, digits)
+
+        def go_deep(self, pic):
+            """Switch the dive from direct to perturbation maths. The shallow target, now a sharp boundary point,
+            is carried on in high precision (target_hp) and steered from here; the view centre is glide_centre()
+            of it, and the reference point is an in-set point of this last sharp picture. Called once, as the view
+            passes SWITCH_SPAN."""
             s = self.state
-            if at_precision_floor(pic["level"]) or picture_is_flat(
-                    pic.get("inside", 0), pic.get("total", 0), pic.get("imin"), pic.get("imax")):
-                s["target"] = choose_target(s["target"])
-                s["target_pt"] = tuple(TARGETS[s["target"]])
-                nxt = self.new_picture(HANDOFF_LEVEL)
-                nxt["handoff"] = True
-                return nxt
-            return self.new_picture(pic["level"] + 1)
+            D = decimal.Decimal
+            s["target_hp"] = (D(repr(s["target_pt"][0])), D(repr(s["target_pt"][1])))
+            shallow_centre = (D(repr(pic["view"][0])), D(repr(pic["view"][1])))
+            s["ref_pt"] = self.ref_from(pic, shallow_centre, deep_digits(pic["level"]))
+            s["deep"] = True
+
+        def steer_deep(self, pic):
+            """Steer the deep target one step along the boundary, carrying its precision, so the descent follows
+            the detail instead of magnifying into a plain area, and choose the next reference point from this
+            picture. True when steered; False when the view holds no central edge at all, the dive's cue to hand
+            off to a fresh target."""
+            s = self.state
+            digits = deep_digits(pic["level"])
+            off = steer_offset(np, pic["counts"], s["cols"], s["rows"], pic["view"][2])
+            if off is None:
+                return False
+            s["ref_pt"] = self.ref_from(pic, pic.get("centre_hp", s["ref_pt"]), digits)
+            s["target_hp"] = rebased_centre(s["target_hp"][0], s["target_hp"][1], off[0], off[1], digits)
+            return True
+
+        def fresh_target(self, level, handoff):
+            """Start a fresh dive from a new edge point (the hand-off). Shallow again and, when handoff is set,
+            cross-faded in by dive(). Used by the no-numpy path at the float floor, and - rarely - when a deep dive
+            steers right off the boundary and the whole view goes plain. This is the only path that eases the scale
+            back; the common deep case never takes it, so the descent reads as continuous."""
+            s = self.state
+            s["target"] = choose_target(s["target"])
+            s["target_pt"] = tuple(TARGETS[s["target"]])
+            s["deep"], s["target_hp"], s["ref_pt"] = False, None, None
+            nxt = self.new_picture(level)
+            nxt["handoff"] = handoff
+            return nxt
+
+        def closer(self, pic):
+            """The picture one step deeper than `pic`, worked out on its own thread. Never None: the dive never
+            ends. With numpy the dive deepens into perturbation maths at SWITCH_SPAN and from there steers its
+            high-precision target down the boundary, zoom unbroken (no float floor, no zoom-out); it eases in a
+            fresh target only if it ever steers clean off the edge. Without numpy it keeps the honest
+            double-precision floor hand-off: at the floor a fresh target is eased in and cross-faded to."""
+            s = self.state
+            nlevel = pic["level"] + 1
+            flat = picture_is_flat(pic.get("inside", 0), pic.get("total", 0), pic.get("imin"), pic.get("imax"))
+            if np is None:
+                if at_precision_floor(pic["level"]) or flat:
+                    return self.fresh_target(HANDOFF_LEVEL, True)
+                return self.new_picture(nlevel)
+            if not s.get("deep"):
+                if flat:                                        # a shallow view gone flat: ease a fresh target in
+                    return self.fresh_target(HANDOFF_LEVEL, True)
+                if span_at(nlevel) < SWITCH_SPAN:
+                    self.go_deep(pic)                           # switch to perturbation; from here the target steers
+                return self.new_picture(nlevel)
+            if not self.steer_deep(pic):                        # steered clean off the boundary: last-resort hand-off
+                return self.fresh_target(HANDOFF_LEVEL, True)
+            return self.new_picture(nlevel)
 
         def dive(self, now, dt):
             # The zoom and the advance/hand-off decision are in dive_step(), tested on its own; here we only make
@@ -871,13 +1154,17 @@ def build(win):
                 return
             s["zoom"], action = dive_step(s["zoom"], dt, shown["level"], work["level"],
                                           work["done"], bool(work.get("handoff")))
-            if action == "handoff":                         # near the floor: dissolve the deep view into a fresh dive
+            if action == "handoff":                         # fallback only: dissolve the view into a fresh dive
                 s["fade"] = (shown, s["look"], now, HANDOFF_SECONDS)
                 s["shown"], s["work"] = work, self.closer(work)
             elif action == "advance":                       # the sharper picture is ready: fade it over the magnified one
                 s["fade"] = (shown, None, now, FADE_SECONDS)
                 s["shown"], s["work"] = work, self.closer(work)
-            s["look"] = view(s["zoom"], s["target_pt"])
+            shown = s["shown"]
+            if shown is not None and shown.get("deep"):     # deep: zoom straight into the shown picture's own centre,
+                s["look"] = (shown["view"][0], shown["view"][1], span_at(s["zoom"]))   # so a re-base pans only in the fade
+            else:
+                s["look"] = view(s["zoom"], s["target_pt"])
 
         def picture(self, p, pic, look):
             s = self.state
@@ -933,9 +1220,10 @@ def build(win):
                 if shown is None:
                     p.drawImage(self.rect(), s["work"]["image"])
                 else:
-                    # Draw the current picture first. With a fixed-target dive the view always lies inside it,
-                    # so this fills the whole screen - never a bare (background) edge. The outgoing picture then
-                    # cross-dissolves out on top of it, so every frame stays fully covered.
+                    # Draw the current picture first. The view always lies inside it - a shallow dive holds its
+                    # target in frame, and a deep dive zooms straight into the shown picture's own centre - so this
+                    # fills the whole screen, never a bare (background) edge. The outgoing picture then
+                    # cross-dissolves out on top of it, so every frame stays fully covered, re-bases included.
                     self.picture(p, shown, look)
                     if s["fade"]:
                         old, where, began, dur = s["fade"]
@@ -947,7 +1235,7 @@ def build(win):
                             self.picture(p, old, where or look)
                             p.setOpacity(1.0)
                 p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-                self.words(p, 16, h - 34, f"MANDELBROT  x{ZOOM ** s['zoom']:,.0f}", 16, pal["dim"])
+                self.words(p, 16, h - 34, f"MANDELBROT  {zoom_text(s['zoom'])}", 16, pal["dim"])
             elif self.kind == "stars":
                 for i, star in enumerate(s.get("stars", ())):
                     at = star_at(star, w, h)
