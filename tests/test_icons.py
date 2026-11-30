@@ -82,6 +82,30 @@ class IgaTabIconTests(unittest.TestCase):
             self.assertEqual(saved.tobytes(), icons.draw_tab(size).tobytes(), size)
 
 
+class MediaTabIconTests(unittest.TestCase):
+    def test_it_is_its_own_icon_the_same_drawing_as_its_help_bitmap(self):
+        from ops_gui import data, helpview
+        self.assertEqual(list(icons.MEDIA_TAB_ART), list(helpview.TAB_ICONS["Media"]))
+        self.assertEqual(data.TAB_ICONS["Media"], "player")
+        self.assertNotEqual(data.TAB_ICONS["Media"], data.TAB_ICONS["Ghost hunt"])   # not the shared media glyph
+
+    def test_it_uses_the_orange_frame_a_navy_body_and_a_cyan_triangle(self):
+        colours = {c for _, _, c in icons.tab_cells(icons.MEDIA_TAB_ART, icons.MEDIA_TAB_ROWS)}
+        self.assertTrue({icons.ORANGE, icons.NAVY, icons.RAILS[2]} <= colours)
+        for x, y, _ in icons.tab_cells(icons.MEDIA_TAB_ART, icons.MEDIA_TAB_ROWS):
+            self.assertTrue(0 <= x < 16 and 0 <= y < 16)
+
+    def test_the_files_are_what_the_tool_draws(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is not installed")
+        for size in icons.TAB_SIZES:
+            path = os.path.join(REPO, "ops_gui", "icons", str(size), "player-bare.png")
+            saved = Image.open(path).convert("RGBA")
+            self.assertEqual(saved.tobytes(), icons.draw_tab(size, icons.MEDIA_TAB_ART, icons.MEDIA_TAB_ROWS).tobytes(), size)
+
+
 class IconLineTests(unittest.TestCase):
     def test_the_projects_own_icon_when_the_checkout_has_it_else_the_themes(self):
         self.assertEqual(launchers.icon_for("/r", "ops-app.png", "fallback", isfile=lambda p: True), "/r/img/ops-app.png")

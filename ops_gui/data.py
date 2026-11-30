@@ -706,7 +706,7 @@ def load_claude_key(path=None):
 TAB_ICONS = {"Wi-Fi": "globe", "GPS": "compass", "LoRa": "email",
              "SDR": "search", "Flipper": "code", "Settings": "cog", "Help": "notes", "Wiki": "domain", "Apps": "rocket", "Marauder": "shield", "Home": "heartbeat", "Network": "server", "Power": "power",
              "Bluetooth": "bluetooth", "Everything": "growth", "Ghost hunt": "media",
-             "IGA": "iga", "Media": "media"}
+             "IGA": "iga", "Media": "player"}
 
 SUN = [
     "................",

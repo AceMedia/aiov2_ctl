@@ -39,8 +39,10 @@ A tab has its icon in two places, and tests/test_icon_parity.py fails if either 
 | Settings | cog | cog |
 | Help | notes | question mark |
 | IGA (optional) | iga (drawn for this app by tools/icons.py) | a browser window with a compass |
+| Media (optional) | player (drawn for this app by tools/icons.py) | a screen with a play triangle |
 
 The rail rows on Overview reuse compass, email, search and server (`RAIL_INFO` in ops_gui/data.py).
 
-Not used by anything yet, kept from the set for tabs to come: backup, brand, cache, camera, check, database,
-domain, human, import, lock, media, migration, people, rocket.
+The Ghost hunt tab uses the `media` glyph from the set (its Help bitmap is a bedsheet ghost). Not used by
+anything yet, kept from the set for tabs to come: backup, brand, cache, camera, check, database, domain, human,
+import, lock, migration, people, rocket.
