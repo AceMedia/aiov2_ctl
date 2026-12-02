@@ -278,8 +278,7 @@ def set_feature_on_boot(feature, enabled):
     rails = _rails_on_boot_from_config(config)
     rails[feature] = bool(enabled)
     config["rails_on_boot"] = rails
-    save_config(config)
-    return True
+    return save_config(config)
 
 
 def print_rails_on_boot_status():
@@ -1129,7 +1128,7 @@ PYGPSCLIENT_CONFIG = """{
 """
 
 
-def prepare_pygpsclient_profile():
+def prepare_pygpsclient_profile(warn=False):
     """
     The pygpsclient package's installer appends a PATH line to the login
     profile and then sources it with bash. On a zsh system that profile
@@ -1141,7 +1140,10 @@ def prepare_pygpsclient_profile():
     if not home:
         return
 
-    for name in (".zprofile", ".zshrc"):
+    zsh_profiles = (".zprofile", ".zshrc")
+    profiles = zsh_profiles + ((".profile", ".bash_profile", ".bashrc") if warn else ())
+    shadows_python = False
+    for name in profiles:
         path = os.path.join(home, name)
         if not os.path.isfile(path):
             continue
@@ -1150,6 +1152,13 @@ def prepare_pygpsclient_profile():
             with open(path) as f:
                 lines = f.read().split("\n")
         except OSError:
+            continue
+
+        shadows_python |= any(
+            line.strip() == PYGPSCLIENT_PATH_LINE
+            for line in lines
+        )
+        if name not in zsh_profiles:
             continue
 
         out = []
@@ -1172,6 +1181,7 @@ def prepare_pygpsclient_profile():
                     changed = True
                     continue
                 seen_path_line = True
+                shadows_python = True
                 # The installer spells the home as /home/"$(logname)", which
                 # comes out empty without a controlling terminal.
                 if stripped != PYGPSCLIENT_PATH_LINE:
@@ -1194,6 +1204,10 @@ def prepare_pygpsclient_profile():
             print(f"Making {path} safe to source from sh…")
             with open(path, "w") as f:
                 f.write("\n".join(out))
+
+    if warn and shadows_python:
+        print("PyGPSClient puts its virtualenv first on PATH. If the tray cannot import PyQt6, "
+              "start it with the system Python: /usr/bin/python3 /usr/local/bin/aiov2_ctl --gui")
 
 
 def finalize_pygpsclient():
@@ -1640,7 +1654,7 @@ def add_apps():
         prepare_pygpsclient_profile()
         failed += apt_install(["pygpsclient"])
         finalize_pygpsclient()
-        prepare_pygpsclient_profile()
+        prepare_pygpsclient_profile(warn=True)
 
         decoder = ensure_adsb_decoder()
         try:
@@ -16668,13 +16682,10 @@ def main():
         if state == "status":
             print_mesh_on_boot_status()
             return
-        if state == "off":
-            apply_mesh_on_boot(False)
-        else:
-            apply_mesh_on_boot(True)
+        sys.exit(0 if apply_mesh_on_boot(state != "off") else 1)
 
     elif arg == "--mesh-off-boot":
-        apply_mesh_on_boot(False)
+        sys.exit(0 if apply_mesh_on_boot(False) else 1)
 
     elif arg == "--boot-rail":
         if len(sys.argv) < 4:
@@ -16694,7 +16705,9 @@ def main():
         else:
             if os.geteuid() != 0:
                 rerun_with_sudo(["--boot-rail", feature, state])
-            set_feature_on_boot(feature, state == "on")
+            if not set_feature_on_boot(feature, state == "on"):
+                print(f"Could not save the {feature} boot state.", file=sys.stderr)
+                sys.exit(1)
             print(f"{feature} boot state set to {'ON' if state == 'on' else 'OFF'}")
 
     elif arg == "--boot-rails-status":
