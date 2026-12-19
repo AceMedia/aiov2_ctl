@@ -731,8 +731,34 @@ class RemotesAdapter(_Adapter):
         got = remotes_rx.readings_from_captures(rows, read=self.read or subghz_survey.read_capture)
         for name, words in got:
             self.add("%s: %s" % (name, words))
+        if any(words.startswith("KeeLoq") for _, words in got):
+            self.add(remotes_rx.KEELOQ_NOTE)
+        if any(words.startswith("Security+") for _, words in got):
+            self.add(remotes_rx.SECPLUS_NOTE)
         self.status = "%d of %d saved capture%s read" % (len(got), len(rows), "" if len(rows) == 1 else "s")
         return True, self.status
+
+
+class SecplusAdapter(_Adapter):
+    """Listens on 315 and 390 MHz with rtl_433's Secplus-v1 decoder and names each remote heard (#504).
+    Receive only: the counter is shown as read-only evidence and nothing is sent."""
+
+    def __init__(self, listen=None):
+        super().__init__()
+        from ops_agent import remotes_rx
+        self.listen = listen or remotes_rx.listen_secplus
+
+    def start(self, arg=None):
+        from ops_agent import remotes_rx
+
+        def job():
+            ok, msg, got = self.listen()
+            for line in remotes_rx.secplus_summary(got):
+                self.add(line)
+            if got:
+                self.add(remotes_rx.SECPLUS_NOTE)
+            return ok, msg
+        return self._background(job)
 
 
 EXTRAS = (
@@ -740,8 +766,13 @@ EXTRAS = (
          "Listens on 433.92 MHz for 20 seconds and classifies every remote it hears.",
          ("rtl_433",), None, "Receive and classify only. Nothing here replays or transmits."),
     Spec("remotes", "Garage and gate remotes",
-         "Reads the saved survey captures and names rolling-code (KeeLoq) remotes.",
-         (), "_always", "Rolling codes cannot be replayed or opened, and this does not try."),
+         "Reads the saved survey captures and names Security+ 1.0 remotes (remote ID, button, counter) "
+         "and KeeLoq remotes (serial, button, battery).",
+         (), "_always", "Receive only. KeeLoq cannot be replayed or opened from a capture; the Security+ "
+         "counter is read-only evidence."),
+    Spec("secplus", "Security+ garage remotes",
+         "Listens on 315 and 390 MHz and names Security+ 1.0 remotes: remote ID, button and counter.",
+         ("rtl_433",), None, "Receive only. The counter is read-only evidence; nothing replays or transmits."),
 )
 _CHECKS["_always"] = lambda which=None: True
 
@@ -758,6 +789,7 @@ def make_adapter(key, work_dir=None):
         return make_aprs(work_dir or os.path.join(tempfile.gettempdir(), "ops-aprs"))
     return {"adsb": AdsbAdapter, "navtex": NavtexAdapter, "hfdl": HfdlAdapter, "dab": DabAdapter,
             "same": SameAdapter, "p25dmr": PoliceAdapter, "subghz": SubghzAdapter, "remotes": RemotesAdapter,
+            "secplus": SecplusAdapter,
             "tetra": lambda: RecordingAdapter("tetra"),
             "epirb": lambda: RecordingAdapter("epirb")}.get(key, lambda: None)()
 
@@ -1150,7 +1182,7 @@ def build_panel(win, Switch=None):
     cards = [PoliceCard(spec) if spec.key == "p25dmr" else Card(spec, spec.key in RUNNABLE)
              for spec in DECODERS + EXTRAS]
     groups = (
-        ("Local signals and amateur radio", ("sensors", "aprs", "pager", "subghz", "remotes")),
+        ("Local signals and amateur radio", ("sensors", "aprs", "pager", "subghz", "remotes", "secplus")),
         ("Marine and aviation", ("ais", "adsb", "acars", "vdl2", "hfdl", "navtex", "epirb")),
         ("Weather and broadcast", ("wxsat", "sonde", "same", "dab")),
         ("Digital voice and networks", ("tetra", "p25dmr")),

@@ -263,8 +263,20 @@ def keeloq_words(r):
 
 
 def decode_capture(rec):
-    """A subghz_survey capture record -> a remotes_rx reading or None. Tries KeeLoq on the longest row."""
-    rows = (rec or {}).get('rows') or []
+    """A subghz_survey capture record -> a remotes_rx reading or None.
+
+    Security+ first: a saved rtl_433 Secplus-v1 event (under 'secplus', or the record itself) or carrier
+    levels (under 'levels', [(on, us), ...]). Then KeeLoq on the longest sliced row."""
+    rec = rec if isinstance(rec, dict) else {}
+    for cand in (rec.get('secplus'), rec):
+        r = secplus_from_rtl433(cand)
+        if r:
+            return r
+    if rec.get('levels'):
+        got = read_levels(rec.get('levels'))
+        if got:
+            return got[0]
+    rows = [r for r in (rec.get('rows') or []) if isinstance(r, dict)]
     if not rows:
         return None
     best = max(rows, key=lambda r: r.get('bits') or 0)
@@ -272,12 +284,144 @@ def decode_capture(rec):
 
 
 def readings_from_captures(captures, read=None):
-    """Saved subghz_survey captures (list_captures rows) -> [(file, words)] for every one KeeLoq reads (#502).
-    `read(name)` loads a full record; receive and classify only."""
-    out = []
+    """Saved subghz_survey captures (list_captures rows) -> [(file, words)] for every one read (#502, #504).
+    Security+ readings of one remote are grouped (in capture order) and, once two distinct counters are seen,
+    the last carries the counter-step evidence. `read(name)` loads a full record; receive and classify only."""
+    out, groups = [], {}
     for row in captures or []:
         rec = read(row.get('file')) if read else row
         r = decode_capture(rec)
-        if r:
-            out.append((row.get('file', ''), keeloq_words(r)))
+        if not r:
+            continue
+        name = row.get('file', '')
+        if r.get('protocol') == 'secplus1':
+            seen = groups.setdefault(r['identity']['remote_id'], [])
+            seen.append(r)
+            words = secplus_words(r)
+            steps = counter_steps(seen)
+            if steps:
+                words += ('; counter steps look rolling (read only)' if steps_look_rolling(steps)
+                          else '; counter steps %s (read only)' % ', '.join(str(s) for s in steps[-4:]))
+            out.append((name, words))
+        else:
+            out.append((name, keeloq_words(r)))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Security+ 1.0 live listen through rtl_433's own named decoder (#504)
+# ---------------------------------------------------------------------------
+# Adapted from Spectral by Stephen Paul, MIT (share/iqread.py decoder pass and the Secplus-v1 reading on the
+# Remotes screen). The sub-GHz survey runs rtl_433 analyser-only (-R 0), which slices nothing a three-level
+# Security+ code can be read from, so this is a second, separate pass with the named decoders on and JSON out.
+# rtl_433 reports `rolling` already un-mirrored: it is the counter with its unsent lowest bit cleared.
+
+SECPLUS_MODEL = 'Secplus-v1'
+SECPLUS_SECS = 15
+
+
+def secplus_listen_cmd(mhz=315.0, secs=SECPLUS_SECS, gain=None):
+    """The argv for one receive-only listen with rtl_433's named decoders on (JSON lines on stdout)."""
+    cmd = ['rtl_433', '-f', str(int(round(float(mhz) * 1e6))), '-s', '1024k', '-F', 'json', '-M', 'level',
+           '-T', str(max(1, min(300, int(secs))))]
+    if gain not in (None, '', 'auto'):
+        cmd += ['-g', str(gain)]
+    return cmd
+
+
+def secplus_from_rtl433(j):
+    """One rtl_433 JSON event -> a Security+ reading, or None if it is not a Secplus-v1 remote."""
+    if not isinstance(j, dict) or str(j.get('model') or '') != SECPLUS_MODEL:
+        return None
+    try:
+        fixed = int(j.get('fixed'))
+        counter = int(j.get('rolling'))
+    except (TypeError, ValueError):
+        return None
+    try:
+        idn = identity(fixed)
+    except Refused:
+        return None
+    if j.get('remote_id') is not None:
+        try:
+            idn['remote_id'] = int(j['remote_id'])
+        except (TypeError, ValueError):
+            pass
+    if j.get('button_id') not in (None, ''):
+        idn['button'] = str(j['button_id'])
+    return {'protocol': 'secplus1', 'fixed_value': fixed, 'counter': counter, 'identity': idn,
+            'repeats': 'rolling', 'replayable': False, 'note': SECPLUS_NOTE}
+
+
+def secplus_from_json(text):
+    """rtl_433 -F json output -> Security+ readings in the order heard. Non-JSON and other models are skipped."""
+    import json
+    out = []
+    for line in str(text or '').splitlines():
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            r = secplus_from_rtl433(json.loads(line))
+        except ValueError:
+            continue
+        if r:
+            out.append(r)
+    return out
+
+
+def secplus_summary(readings):
+    """Readings -> one line per remote (remote id and button), with the counter shown as read-only evidence."""
+    groups = {}
+    for r in readings or ():
+        idn = r['identity']
+        groups.setdefault((idn['remote_id'], idn['button']), []).append(r)
+    lines = []
+    for rs in groups.values():
+        steps = counter_steps(rs)
+        s = secplus_words(rs[-1])
+        if steps:
+            how = ('counter stepping as a rolling code should' if steps_look_rolling(steps)
+                   else 'counter steps %s' % ', '.join(str(x) for x in steps[:4]))
+            s += '; %d presses seen, %s' % (len(steps) + 1, how)
+        lines.append(s)
+    return lines
+
+
+def listen_secplus(bands=SECPLUS_MHZ, secs=SECPLUS_SECS, gain=None, runner=None, lock=None):
+    """Listen on each Security+ band in turn over the shared dongle lock. Returns (ok, message, readings).
+    RECEIVE ONLY, and fails closed when the dongle is busy or rtl_433 will not run."""
+    import subprocess
+    if runner is None:
+        def runner(cmd, timeout):
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            return p.stdout or ''
+    if lock is None:
+        import fcntl
+        import os
+        from . import sensors433
+        try:
+            fd = os.open(sensors433._lock_path(), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            return False, 'Could not open the dongle lock', []
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False, 'Busy: another screen has the dongle', []
+        release = lambda: os.close(fd)
+    else:
+        if not lock():
+            return False, 'Busy: another screen has the dongle', []
+        release = lambda: None
+    got = []
+    try:
+        for mhz in bands:
+            try:
+                got += secplus_from_json(runner(secplus_listen_cmd(mhz, secs, gain), int(secs) + 15))
+            except (OSError, subprocess.SubprocessError) as exc:
+                return False, 'rtl_433 did not run: %s' % str(exc)[:60], got
+    finally:
+        release()
+    return True, '%d Security+ press%s heard on %s MHz' % (
+        len(got), '' if len(got) == 1 else 'es', ' and '.join('%g' % b for b in bands)), got

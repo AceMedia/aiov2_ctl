@@ -2,6 +2,12 @@
 
 ## Unreleased on fork beta
 
+- I've added a Security+ garage remotes card to Decoders. It listens on 315 and
+  390 MHz with rtl_433's own Security+ 1.0 decoder and names each remote it
+  hears by remote ID and button, with the counter shown as read-only evidence
+  that it is a rolling code. The KeeLoq card now says plainly that a KeeLoq
+  remote cannot be replayed or opened, so clients know what to expect. Both are
+  receive only. This builds on Stephen Paul's Spectral, with thanks.
 - The Radio tab is restyled as a classic receiver (a tuning dial and needle, a
   big frequency readout, a stereo light and RDS name, presets and seek), so it is
   clearly its own thing next to the SDR tab.

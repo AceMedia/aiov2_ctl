@@ -123,3 +123,43 @@ def test_decode_capture():
 def test_no_transmit_surface():
     for name in ('for_press', 'levels', 'iq', 'frame', 'obfuscate', 'interleave', 'pulses', 'flex'):
         assert not hasattr(rx, name)
+
+
+# ---- Security+ from saved captures (#504) ----
+
+def _sp_event(remote, switch, counter):
+    import json
+    return json.dumps({"model": "Secplus-v1", "id": remote, "fixed": remote * 27 + 1 * 9 + switch,
+                       "rolling": counter, "remote_id": remote})
+
+
+def test_secplus_capture_names_remote_button_counter():
+    import json
+    rec = {"secplus": json.loads(_sp_event(4242, 1, 3000)), "rows": []}
+    r = rx.decode_capture(rec)
+    assert r["protocol"] == "secplus1"
+    assert r["identity"]["remote_id"] == 4242 and r["identity"]["button"] == "left"
+    assert r["counter"] == 3000 and r["replayable"] is False
+
+
+def test_secplus_capture_from_levels_before_keeloq():
+    fixed = 77 * 27 + 9 + 2
+    r = rx.decode_capture({"levels": _secplus_levels(fixed, 600), "rows": []})
+    assert r["identity"]["remote_id"] == 77 and r["identity"]["button"] == "right"
+
+
+def test_secplus_counter_sequence_gives_rolling_evidence():
+    import json
+    caps = [{"file": "c%d.json" % i, "secplus": json.loads(_sp_event(9, 0, c))}
+            for i, c in enumerate((300, 303, 306))]
+    got = rx.readings_from_captures(caps)
+    assert len(got) == 3
+    assert "counter 306 (read only)" in got[-1][1]
+    assert got[-1][1].endswith("counter steps look rolling (read only)")
+    assert "rolling (read only)" not in got[0][1]
+
+
+def test_secplus_odd_steps_are_listed_not_called_rolling():
+    import json
+    caps = [{"file": "x", "secplus": json.loads(_sp_event(9, 0, c))} for c in (300, 400)]
+    assert "counter steps 100" in rx.readings_from_captures(caps)[-1][1]
