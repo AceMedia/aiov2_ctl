@@ -2,6 +2,14 @@
 
 ## Unreleased on fork beta
 
+- The Sub-GHz survey on the Decoders tab now does the whole walkthrough job I
+  wanted from it: every press it hears is kept in the capture store, presses
+  from the same remote are grouped together, and each remote gets one verdict
+  with the confidence right at the front (FIXED 95%, ROLLING 80% and so on),
+  followed by the decoded serial and button. Fixed codes, the replayable ones,
+  sort to the top, and the verdicts are written to a JSON report under
+  Recordings/SubGHz/reports so I can take a client through them afterwards.
+  Receive and analysis only, built on Stephen Paul's Spectral survey code.
 - The Radio tab is restyled as a classic receiver (a tuning dial and needle, a
   big frequency readout, a stereo light and RDS name, presets and seek), so it is
   clearly its own thing next to the SDR tab.

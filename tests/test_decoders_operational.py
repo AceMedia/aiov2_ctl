@@ -380,9 +380,10 @@ def test_live_watchlist_events_reach_notifications(tmp_path, monkeypatch):
         same = attach("same", dp.SameAdapter())
         recordings = [attach(key, dp.RecordingAdapter(key, read=lambda _: ["distress"]))
                       for key in ("tetra", "epirb")]
-        survey = attach("subghz", dp.SubghzAdapter(survey=lambda: (True, "done", [{}])))
+        survey = attach("subghz", dp.SubghzAdapter(survey=lambda: (True, "done", [{}]),
+                                                   session=lambda r: {"verdicts": [{}]}))
         remotes = attach("remotes", dp.RemotesAdapter(listing=lambda: []))
-        monkeypatch.setattr(subghz_survey, "summary", lambda _: "distress")
+        monkeypatch.setattr(subghz_survey, "verdict_line", lambda _: "distress")
         monkeypatch.setattr(remotes_rx, "readings_from_captures", lambda *a, **kw: [("capture", "distress")])
         for adapter in recordings + [survey]:
             adapter._background = lambda job: job()

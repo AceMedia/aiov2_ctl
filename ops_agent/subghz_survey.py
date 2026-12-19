@@ -458,9 +458,13 @@ def save_capture(rec, label='', mhz=DEFAULT_MHZ, raw=None, d=None, when=None):
     out = dict(rec or {})
     out.update(label=str(label or ''), mhz=float(mhz), raw=raw or '', saved=time.time())
     p = cap_path(when, label, mhz, d)
+    base, n = p[:-len('.json')], 2
+    while os.path.exists(p):                # several presses in one second must not overwrite each other
+        p = '%s_%d.json' % (base, n)
+        n += 1
     tmp = p + '.new'
     with open(tmp, 'w') as fh:
-        json.dump(out, fh, sort_keys=True, indent=1)
+        json.dump(out, fh, sort_keys=True, indent=1, default=str)
     os.replace(tmp, p)
     prune(d)
     return p
@@ -824,3 +828,83 @@ def run_survey_locked(mhz=DEFAULT_MHZ, secs=20, gain=None, runner=None, lock=Non
     finally:
         release()
     return True, '%d package%s heard on %.2f MHz' % (len(recs), '' if len(recs) == 1 else 's', float(mhz)), recs
+
+
+# ---------------------------------------------------------------------------
+# a survey session: store every press, group presses into remotes, judge each, persist the report
+# ---------------------------------------------------------------------------
+
+REPORT_DIRNAME = 'reports'
+BADGE = {'fixed': 'FIXED', 'rolling': 'ROLLING', 'unknown': 'UNSURE'}
+
+
+def remote_key(rec):
+    """Which remote a press came from. A decoded serial (EV1527 ID, PT2262 address pins, KeeLoq serial) is the
+    remote itself, so a KeeLoq fob whose hopping half changes still groups as one remote. Without one, the
+    sliced code is all there is: identical codes group, a different code counts as a different remote."""
+    rec = rec or {}
+    d = rec.get('decoded') or {}
+    if d.get('serial'):
+        return '%s:%s' % (rec.get('family_key') or 'remote', d['serial'])
+    return 'code:%s:%s' % (rec.get('bits') or 0, re.sub(r'\s+', '', rec.get('code_hex') or ''))
+
+
+def group_presses(recs):
+    """[(key, [presses...]), ...] in the order each remote was first heard; noise is dropped."""
+    groups, order = {}, []
+    for r in recs or ():
+        r = assess(r) if 'family_key' not in (r or {}) else r
+        if r.get('noise') or not r.get('bits'):
+            continue
+        k = remote_key(r)
+        if k not in groups:
+            groups[k] = []
+            order.append(k)
+        groups[k].append(r)
+    return [(k, groups[k]) for k in order]
+
+
+def verdict_line(v):
+    """The verdict with its confidence up front, then the serial and button, then the summary in words."""
+    d = v.get('decoded') or {}
+    head = '[%s %d%%]' % (BADGE.get(v.get('repeats'), 'UNSURE'), round((v.get('confidence_score') or 0) * 100))
+    ident = ''
+    if d.get('serial'):
+        ident = ' serial %s' % d['serial'] + (' button %s' % d['button'] if d.get('button') else '')
+    presses = v.get('presses') or 0
+    return '%s%s, %d press%s: %s' % (head, ident, presses, '' if presses == 1 else 'es', v.get('summary', ''))
+
+
+def report_path(d=None, when=None):
+    t = time.localtime(when if when is not None else time.time())
+    return os.path.join(d or CAPDIR, REPORT_DIRNAME, 'subghz_%s.json' % time.strftime('%Y%m%d_%H%M%S', t))
+
+
+def survey_session(recs, mhz=DEFAULT_MHZ, d=None, save=True, report=True, when=None):
+    """Turn one run's packages into verdicts. Saves every real press to the capture store, groups presses into
+    remotes, judges each (presses beat timing) and writes the verdicts as a JSON report for the client
+    walkthrough. Returns {'verdicts', 'saved', 'report', 'noise'}; a full or read-only disk is not fatal."""
+    recs = [assess(r) if 'family_key' not in (r or {}) else r for r in recs or ()]
+    noise = sum(1 for r in recs if r.get('noise') or not r.get('bits'))
+    saved, verdicts = [], []
+    for i, (key, presses) in enumerate(group_presses(recs), 1):
+        label = 'remote %d' % i
+        v = verdict(presses, label=label)
+        v['mhz'] = float(mhz)
+        v['key'] = key
+        verdicts.append(v)
+        if save:
+            for p in presses:
+                try:
+                    saved.append(save_capture(p, label=label, mhz=mhz, d=d, when=when))
+                except OSError:
+                    pass
+    # Findings first, then by confidence: the replayable remotes are what a walkthrough is about.
+    verdicts.sort(key=lambda v: (not v.get('replayable'), -(v.get('confidence_score') or 0)))
+    path = ''
+    if report and verdicts:
+        try:
+            path = export_report(verdicts, report_path(d, when))
+        except OSError:
+            path = ''
+    return {'verdicts': verdicts, 'saved': saved, 'report': path, 'noise': noise}

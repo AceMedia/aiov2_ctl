@@ -702,18 +702,37 @@ class PoliceAdapter(_Adapter):
 
 
 class SubghzAdapter(_Adapter):
-    def __init__(self, survey=None):
+    """Runs rtl_433 -A, stores every press, groups presses into remotes and shows one verdict per remote with
+    its confidence first ([FIXED 95%] serial ABCDE button 5 ...). The verdicts go to a JSON report too."""
+
+    def __init__(self, survey=None, session=None):
         super().__init__()
         from ops_agent import subghz_survey
         self.survey = survey or subghz_survey.run_survey_locked
+        self.session = session or subghz_survey.survey_session
+        self.verdicts = []
+        self.report = ""
 
     def start(self, arg=None):
         from ops_agent import subghz_survey
 
         def job():
             ok, msg, recs = self.survey()
-            for r in recs:
-                self.add(subghz_survey.summary(r))
+            if not ok or not recs:
+                return ok, msg
+            got = self.session(recs)
+            self.verdicts, self.report = got.get("verdicts") or [], got.get("report") or ""
+            for v in self.verdicts:
+                d = v.get("decoded") or {}
+                self.add(subghz_survey.verdict_line(v), fields={
+                    "repeats": v.get("repeats"), "confidence": v.get("confidence_score"),
+                    "serial": d.get("serial", ""), "button": d.get("button", ""),
+                    "replayable": bool(v.get("replayable"))})
+            fixed = sum(1 for v in self.verdicts if v.get("replayable"))
+            msg = "%s: %d remote%s, %d fixed" % (msg, len(self.verdicts),
+                                                 "" if len(self.verdicts) == 1 else "s", fixed)
+            if self.report:
+                msg += ", report saved"
             return ok, msg
         return self._background(job)
 
