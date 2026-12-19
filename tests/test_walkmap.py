@@ -556,5 +556,72 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(wm.status_line([], [], cov), wm.NO_FIX)
 
 
+def flock_line(at=20, addr="B4:1E:52:00:00:01", rssi=-70, **extra):
+    rec = {"ts": T0 + at, "lat": 53.2, "lon": -1.3, "source": "Wi-Fi", "name": "Flock-a1b2c3", "addr": addr,
+           "level": "high", "score": 90, "rssi": rssi, "why": [["SSID starts with Flock-", 60], ["Flock OUI", 30]]}
+    rec.update(extra)
+    return json.dumps(rec)
+
+
+class FlockTests(unittest.TestCase):
+    def test_parser_keeps_good_lines_and_skips_damaged_ones(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, wm.FLOCK_NAME), "w") as f:
+                f.write("\n".join([flock_line(), "{not json", "[1, 2]", flock_line(lat=200),
+                                   flock_line(addr="", name=""), flock_line(at=-500), flock_line(at=30)[:40],
+                                   "", flock_line(at=40, rssi=None, why="junk")]) + "\n")
+            rows, skipped = wm.read_flock_counted(T0, T0 + 100, d)
+            self.assertEqual([r["ts"] for r in rows], [T0 + 20, T0 + 40])
+            self.assertEqual(skipped, 5)
+            self.assertEqual(rows[0]["kind"], "flock")
+            self.assertEqual(rows[0]["addr"], "b4:1e:52:00:00:01")
+            self.assertEqual(rows[0]["rssi"], -70.0)
+            self.assertFalse(rows[1]["rssi_known"])
+            self.assertEqual(rows[1]["why"], [])
+            self.assertEqual(wm.read_flock(T0, T0 + 100, os.path.join(d, "missing")), [])
+
+    def test_rolled_file_is_read_too_and_merged_into_read_heard(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, wm.FLOCK_NAME + ".1"), "w") as f:
+                f.write(flock_line(at=5, addr="b4:1e:52:00:00:02") + "\n")
+            with open(os.path.join(d, wm.FLOCK_NAME), "w") as f:
+                f.write(flock_line(at=20) + "\n" + flock_line(at=25, rssi=-50) + "\nbad\n")
+            wifi_log(("aa:bb:cc:dd:ee:01", "Cafe", -60, 10, 53.1, -1.2)).save(d, now=T0 + 20)
+            rows, cov = wm.read_heard_coverage(T0, T0 + 100, d)
+            flocks = [r for r in rows if r["kind"] == "flock"]
+            self.assertEqual(sorted(r["addr"] for r in flocks), ["b4:1e:52:00:00:01", "b4:1e:52:00:00:02"])
+            self.assertEqual([r["rssi"] for r in flocks if r["addr"].endswith("01")], [-50.0])   # strongest kept
+            self.assertTrue(any(r["kind"] == "wifi" for r in rows))
+            self.assertEqual(cov["skipped_rows"], 1)
+            self.assertIn("2 possible Flock cameras.", wm.status_line([1], rows))
+
+    def test_words_say_flock_camera_with_level_and_why(self):
+        r = wm._flock_row(flock_line())
+        self.assertIn("Flock camera? (high) SSID starts with Flock-; Flock OUI", wm.mark_text(r))
+        self.assertIn("-70 dBm", wm.mark_text(r))
+        self.assertIn("Flock camera? (high)", wm.describe(r))
+        self.assertIn(wm.MEANING, wm.describe(r))
+        quiet = wm._flock_row(flock_line(rssi=None))
+        self.assertNotIn("dBm", wm.mark_text(quiet) + wm.describe(quiet))
+        self.assertFalse(any("Flock" in line for line in wm.legend_lines()))
+        self.assertTrue(any("Flock camera? (level) why" in line for line in wm.legend_lines(flock=True)))
+        self.assertTrue(wm.picked_lines([r]))
+
+    def test_gpx_and_geojson_carry_the_sighting(self):
+        r = wm._flock_row(flock_line())
+        track = wm.track_of([fix(0, 53.2, -1.3), fix(5, 53.2001, -1.3)])
+        root = ET.fromstring(wm.gpx_text(track, [r], "x"))
+        wpts = root.findall(GPX + "wpt")
+        self.assertEqual(len(wpts), 1)
+        self.assertEqual(wpts[0].find(GPX + "type").text, "Flock camera")
+        self.assertIn("Flock camera? (high)", wpts[0].find(GPX + "desc").text)
+        feats = json.loads(wm.geojson_text(track, [r, wm._flock_row(flock_line(rssi=None))]))["features"]
+        heard = [f["properties"] for f in feats if f["properties"]["kind"] == "heard"]
+        self.assertEqual(heard[0]["type"], "Flock camera")
+        self.assertEqual(heard[0]["flock_level"], "high")
+        self.assertEqual(heard[0]["flock_why"], ["SSID starts with Flock-", "Flock OUI"])
+        self.assertIsNone(heard[1]["rssi_dbm"])
+
+
 if __name__ == "__main__":
     unittest.main()

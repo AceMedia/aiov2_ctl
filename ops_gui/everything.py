@@ -2130,7 +2130,8 @@ def build_page(win):
                         words = "No local GPS track was recorded."
                     words += f" {len(self.mesh_marks)} self-reported mesh positions."
             legend = walkmap.legend_lines(any("sdr" in point for point in self.track),
-                                          bool(self.mesh_marks)) if self.track or self.mesh_marks else []
+                                          bool(self.mesh_marks),
+                                          any(r["kind"] == "flock" for r in self.heard or ())) if self.track or self.mesh_marks else []
             self.map_info.setText("\n".join([words, *legend]))
 
         def map_moved(self, ts):

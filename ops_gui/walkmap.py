@@ -23,10 +23,12 @@ from xml.sax.saxutils import escape
 
 from . import gps_track
 
-KINDS = {"wifi": "Wi-Fi", "bt": "Bluetooth", "mesh": "Mesh node"}
+KINDS = {"wifi": "Wi-Fi", "bt": "Bluetooth", "mesh": "Mesh node", "flock": "Flock camera"}
 MESH_MOST = 32
 MESH_MEANING = "Position reported by the mesh node itself"
-WHAT = {"wifi": "Wi-Fi network", "bt": "Bluetooth address"}
+WHAT = {"wifi": "Wi-Fi network", "bt": "Bluetooth address", "flock": "Possible Flock camera"}
+FLOCK_NAME = "flock-sightings.jsonl"   # written by flock_view.record_sighting
+FLOCK_NO_RSSI = -127.0               # a sighting with no signal level still needs a number to rank by
 MEANING = "where the uConsole was when it heard this strongest, not where the device is"
 EXPORTS = ("gpx", "geojson")
 LOG_NAME = re.compile(r"^(wardrive|bluetooth)-(\d{8}-\d{6})(?:-\d+)?\.wigle\.csv$")
@@ -268,6 +270,58 @@ def log_files(directory=None, since=None):
     return found
 
 
+def _flock_row(line):
+    """One sighting line as a map row, or None when it is not a whole, sensible record."""
+    try:
+        rec = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(rec, dict) or not _number(rec.get("ts")) or not _place(rec.get("lat"), rec.get("lon")):
+        return None
+    addr, name = rec.get("addr"), rec.get("name")
+    addr = addr.lower()[:80] if isinstance(addr, str) else ""
+    name = name[:80] if isinstance(name, str) else ""
+    if not (addr or name):
+        return None
+    why = []
+    for item in rec.get("why") if isinstance(rec.get("why"), list) else ():
+        if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str) and _number(item[1]):
+            why.append((item[0][:120], item[1]))
+    rssi, level, source = rec.get("rssi"), rec.get("level"), rec.get("source")
+    return {"kind": "flock", "addr": addr or name, "name": name, "ts": float(rec["ts"]), "lat": rec["lat"],
+            "lon": rec["lon"], "rssi": float(rssi) if _number(rssi) else FLOCK_NO_RSSI, "rssi_known": _number(rssi),
+            "level": level[:20] if isinstance(level, str) else "",
+            "score": rec["score"] if _number(rec.get("score")) else None,
+            "source": source[:40] if isinstance(source, str) else "", "why": why, "channel": "", "auth": ""}
+
+
+def read_flock_counted(t0, t1, directory=None):
+    """read_flock(), with how many damaged lines were dropped: (rows, skipped)."""
+    d = directory or log_dir()
+    rows, skipped = [], 0
+    for path in (os.path.join(d, FLOCK_NAME + ".1"), os.path.join(d, FLOCK_NAME)):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read(MAX_LOG_BYTES)
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            row = _flock_row(line)
+            if row is None:
+                skipped += 1
+            elif math.floor(t0) <= row["ts"] <= t1:
+                rows.append(row)
+    return rows, skipped
+
+
+def read_flock(t0, t1, directory=None):
+    """The Flock camera sightings kept between two times, each where the uConsole was when it heard it. A line
+    that is cut short or damaged is skipped, never guessed at."""
+    return read_flock_counted(t0, t1, directory)[0]
+
+
 def read_heard_coverage(t0, t1, directory=None):
     """read_heard(), with a coverage summary of what could not be read in full, so a sparse map is never
     mistaken for an empty one: (rows, coverage). coverage is {'logs', 'read_failures', 'truncated',
@@ -290,6 +344,9 @@ def read_heard_coverage(t0, t1, directory=None):
         parsed, _seen, dropped = _parse_wigle(text)
         skipped += dropped
         rows += in_span(parsed, t0, t1)
+    flock_rows, flock_bad = read_flock_counted(t0, t1, directory)
+    rows += flock_rows
+    skipped += flock_bad
     kept, capped = strongest_counted(rows)
     return kept, {"logs": len(paths), "read_failures": read_failures, "truncated": truncated,
                   "skipped_rows": skipped, "capped": capped}
@@ -373,7 +430,19 @@ def mark_text(row):
         fix = row["fix_time"]
         age = gps_track.duration_text(row["ts"] - fix) + " old at capture" if fix is not None else "fix age unknown"
         return f"Mesh node {name} ({row['addr']}) · {age} · {MESH_MEANING}"
+    if row["kind"] == "flock":
+        return f"{flock_text(row)}  {name}  {row['addr']}{_signal(row)}  heard {clock(row['ts'])}"
     return f"{KINDS[row['kind']]}  {name}  {row['addr']}  {row['rssi']:.0f} dBm  first heard {clock(row['ts'])}"
+
+
+def _signal(row):
+    return f"  {row['rssi']:.0f} dBm" if row.get("rssi_known", True) else ""
+
+
+def flock_text(row):
+    """'Flock camera? (level) why': a hint, with the reasons it was flagged, never a finding."""
+    why = "; ".join(text for text, _points in row.get("why") or ())
+    return f"Flock camera? ({row.get('level') or 'low'})" + (f" {why}" if why else "")
 
 
 def picked_lines(rows, limit=CLUSTER_INLINE):
@@ -431,7 +500,7 @@ def cluster_addr_text(rows):
     return text, said
 
 
-def legend_lines(sdr=False, mesh=False):
+def legend_lines(sdr=False, mesh=False, flock=False):
     lines = ["Line: the uConsole's own track, from this session's GPS readings, with its start and end marked.",
             f"Square: a Wi-Fi network. Diamond: a Bluetooth address. Each mark is {MEANING}.",
             "Marks come from the wardrive and Bluetooth logs saved during the session. Tap a mark to read it; "
@@ -440,6 +509,9 @@ def legend_lines(sdr=False, mesh=False):
 
     if mesh:
         lines.append("Cross: self-reported mesh node position. Tap for the fix age at capture.")
+    if flock:
+        lines.append("Ring: Flock camera? (level) why, where the uConsole was when the Flock camera watch "
+                     "flagged it. A hint from published markers, not proof.")
     if sdr:
         lines.append("Dot on the track: an SDR reading at the uConsole’s GPS fix. Tap the track to read it.")
     return lines
@@ -496,8 +568,11 @@ def status_line(track, heard, coverage=None):
         return base if not detail else base + " " + detail
     wifi = sum(1 for r in heard if r["kind"] == "wifi")
     bt = sum(1 for r in heard if r["kind"] == "bt")
+    flock = sum(1 for r in heard if r["kind"] == "flock")
     base = text + (f" {wifi} Wi-Fi network{'' if wifi == 1 else 's'} and {bt} Bluetooth address{'' if bt == 1 else 'es'} "
                    "from the saved logs, first heard during this session.")
+    if flock:
+        base += f" {flock} possible Flock camera{'' if flock == 1 else 's'}."
     return base if not detail else base + " " + detail
 
 
@@ -515,6 +590,10 @@ def _utc(ts):
 def describe(row):
     if row["kind"] == "mesh":
         return mark_text(row)
+    if row["kind"] == "flock":
+        signal = f", {row['rssi']:.0f} dBm" if row.get("rssi_known", True) else ""
+        return (f"{flock_text(row)}. {row['addr']} via {row.get('source') or 'scan'}{signal}, recorded "
+                f"{_utc(row['ts'])}. This point is {MEANING}.")
     return (f"{WHAT[row['kind']]} {row['addr']}, {row['rssi']:.0f} dBm at its strongest, recorded {_utc(row['ts'])}. "
             f"This point is {MEANING}.")
 
@@ -572,7 +651,11 @@ def geojson_text(track, heard, name="uConsole walk", gap=GAP_S):
         features.append({"type": "Feature",
                          "geometry": {"type": "Point", "coordinates": [round(r["lon"], 6), round(r["lat"], 6)]},
                          "properties": {"kind": "heard", "type": KINDS[r["kind"]], "name": r.get("name") or "",
-                                        "address": r["addr"], "rssi_dbm": r["rssi"], "recorded": _utc(r["ts"]),
+                                        "address": r["addr"], "recorded": _utc(r["ts"]),
+                                        "rssi_dbm": r["rssi"] if r.get("rssi_known", True) else None,
+                                        **({"flock_level": r.get("level") or "", "flock_score": r.get("score"),
+                                            "flock_why": [text for text, _p in r.get("why") or ()]}
+                                           if r["kind"] == "flock" else {}),
                                         "channel": r.get("channel") or "", "security": r.get("auth") or "",
                                         "position_is": MEANING}})
     return json.dumps({"type": "FeatureCollection", "features": features}, indent=1) + "\n"
@@ -658,6 +741,11 @@ def build_view(win):
             x, y, c = int(x), int(y), QColor(colour)
             if kind == "wifi":
                 p.fillRect(x - 4 - grow, y - 4 - grow, 9 + 2 * grow, 9 + 2 * grow, c)
+            elif kind == "flock":                        # a ring: hollow, so it reads apart from the others
+                p.fillRect(x - 6 - grow, y - 6 - grow, 13 + 2 * grow, 3, c)
+                p.fillRect(x - 6 - grow, y + 4 + grow, 13 + 2 * grow, 3, c)
+                p.fillRect(x - 6 - grow, y - 6 - grow, 3, 13 + 2 * grow, c)
+                p.fillRect(x + 4 + grow, y - 6 - grow, 3, 13 + 2 * grow, c)
             elif kind == "mesh":
                 p.fillRect(x - 2 - grow, y - 6 - grow, 5 + 2 * grow, 13 + 2 * grow, c)
                 p.fillRect(x - 6 - grow, y - 2 - grow, 13 + 2 * grow, 5 + 2 * grow, c)
@@ -692,7 +780,7 @@ def build_view(win):
             for point, (x, y) in zip(self.track, line):
                 if "sdr" in point:
                     p.fillRect(int(x) - 2, int(y) - 2, 5, 5, QColor(pal["accent2"]))
-            colours = {"wifi": pal["data"], "bt": pal["accent2"], "mesh": pal["good"]}
+            colours = {"wifi": pal["data"], "bt": pal["accent2"], "mesh": pal["good"], "flock": pal["hot"]}
             for row, (x, y) in zip(self.heard, lay["heard"]):
                 self.mark(p, row["kind"], x, y, colours[row["kind"]])
             endpoints = ((line[0], "start", pal["good"]), (line[-1], "end", pal["hot"])) if line else ()
@@ -734,7 +822,7 @@ def build_view(win):
             lay = self.placed()
             p.drawPixmap(0, 0, self._base_pixmap(pal, lay, w, h))
             line = lay["track"]
-            colours = {"wifi": pal["data"], "bt": pal["accent2"], "mesh": pal["good"]}
+            colours = {"wifi": pal["data"], "bt": pal["accent2"], "mesh": pal["good"], "flock": pal["hot"]}
             for j in self.chosen:                            # the marks a tap read out, lit on top of the base
                 if j < len(lay["heard"]):
                     self.mark(p, self.heard[j]["kind"], *lay["heard"][j], pal["text"], grow=2)
