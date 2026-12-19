@@ -28,23 +28,30 @@ FLIPPER = {"kind": "flipper", "name": "Flipper", "label": "Flipper Zero",
 class RailTests(unittest.TestCase):
     def test_states(self):
         for level, want in ((1, "on"), (0, "off"), (None, None)):
-            with mock.patch.object(a.GpioController, "get_gpio", return_value=level):
+            with mock.patch.object(a.GpioController, "get_pin_state", return_value=(level, "pinctrl")):
                 self.assertEqual(a.usb_rail_state(), want)
 
     def test_unreadable_rail_is_not_an_error(self):
-        with mock.patch.object(a.GpioController, "get_gpio", side_effect=OSError):
+        with mock.patch.object(a.GpioController, "get_pin_state", side_effect=OSError):
             self.assertIsNone(a.usb_rail_state())
             self.assertEqual(a.usb_rail_hint(), "")
 
+    def test_unknown_and_boot_default_are_not_live_readings(self):
+        for level, source in ((False, "unknown"), (True, "boot_default"),
+                              (False, "boot_default")):
+            with mock.patch.object(a.GpioController, "get_pin_state", return_value=(level, source)):
+                self.assertIsNone(a.usb_rail_state())
+                self.assertEqual(a.usb_rail_hint(), "")
+
     def test_hint_only_when_off(self):
-        with mock.patch.object(a.GpioController, "get_gpio", return_value=0):
+        with mock.patch.object(a.GpioController, "get_pin_state", return_value=(0, "pinctrl")):
             self.assertIn("USB on", a.usb_rail_hint())
-        with mock.patch.object(a.GpioController, "get_gpio", return_value=1):
+        with mock.patch.object(a.GpioController, "get_pin_state", return_value=(1, "pinctrl")):
             self.assertEqual(a.usb_rail_hint(), "")
 
     def test_missing_device_errors_mention_a_dead_rail(self):
         with mock.patch.object(a, "detect_companions", return_value=[]), \
-                mock.patch.object(a.GpioController, "get_gpio", return_value=0):
+                mock.patch.object(a.GpioController, "get_pin_state", return_value=(0, "pinctrl")):
             with self.assertRaises(a.FlipperError) as cm:
                 a._flipper_port()
             self.assertIn("rail is OFF", str(cm.exception))
@@ -57,7 +64,7 @@ class JsonTests(unittest.TestCase):
     def test_json_output(self):
         out = io.StringIO()
         with mock.patch.object(a, "detect_companions", return_value=[FLIPPER]), \
-                mock.patch.object(a.GpioController, "get_gpio", return_value=1), \
+                mock.patch.object(a.GpioController, "get_pin_state", return_value=(1, "pinctrl")), \
                 redirect_stdout(out):
             self.assertEqual(a.show_companions(as_json=True), 0)
         data = json.loads(out.getvalue())
@@ -67,7 +74,7 @@ class JsonTests(unittest.TestCase):
     def test_json_with_nothing_attached(self):
         out = io.StringIO()
         with mock.patch.object(a, "detect_companions", return_value=[]), \
-                mock.patch.object(a.GpioController, "get_gpio", return_value=None), \
+                mock.patch.object(a.GpioController, "get_pin_state", return_value=(False, "unknown")), \
                 redirect_stdout(out):
             a.show_companions(as_json=True)
         data = json.loads(out.getvalue())

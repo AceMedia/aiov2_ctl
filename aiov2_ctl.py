@@ -2917,10 +2917,10 @@ def usb_rail_state():
     if pin is None:
         return None
     try:
-        level = GpioController.get_gpio(pin)
+        level, source = GpioController.get_pin_state(pin)
     except Exception:
         return None
-    if level is None:
+    if level is None or source not in ("pinctrl", "gpiod"):
         return None
     return "on" if level else "off"
 
@@ -2934,15 +2934,22 @@ def usb_rail_hint():
 
 def _tty_nodes(dev_path):
     """tty names (ttyACM0, ttyUSB0...) belonging to a USB device, if any."""
-    names = []
+    names = set()
     try:
         for iface in os.listdir(dev_path):
-            tty_dir = os.path.join(dev_path, iface, "tty")
-            if os.path.isdir(tty_dir):
-                names += sorted(os.listdir(tty_dir))
+            iface_path = os.path.join(dev_path, iface)
+            # CDC ACM exposes tty/ttyACM*, while USB-serial drivers expose
+            # ttyUSB* directly under the interface.
+            for directory in (iface_path, os.path.join(iface_path, "tty")):
+                try:
+                    entries = os.listdir(directory)
+                except OSError:
+                    continue
+                names.update(name for name in entries
+                             if re.fullmatch(r"tty(?:ACM|USB)\d+", name))
     except OSError:
         pass
-    return names
+    return sorted(names)
 
 
 def detect_companions():
@@ -4226,11 +4233,11 @@ def _marauder_port(explicit=None):
 def marauder_scan(ser, mode, seconds, log, say=print):
     """Run a passive scan, stream and log what comes back, always stop it."""
     command = MARAUDER_SCAN_MODES[mode]
-    ser.send(command)
-    log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} started: {command} for {seconds}s")
-    end = time.monotonic() + seconds
     unsupported = False
     try:
+        ser.send(command)
+        end = time.monotonic() + seconds
+        log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} started: {command} for {seconds}s")
         while time.monotonic() < end and not unsupported:
             for line in ser.read_lines(min(0.5, max(0.0, end - time.monotonic()))):
                 say(line)

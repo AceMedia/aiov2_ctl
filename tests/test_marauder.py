@@ -112,6 +112,15 @@ class MarauderCommandTests(unittest.TestCase):
         time.sleep(0.2)
         self.assertIn("stopscan", self.fake.received)
 
+    def test_scan_stops_if_initial_log_write_fails(self):
+        ser = mock.Mock()
+        log = mock.Mock()
+        log.write.side_effect = OSError("disk full")
+        with self.assertRaises(OSError):
+            a.marauder_scan(ser, "all", 5, log)
+        self.assertEqual(ser.send.call_args_list,
+                         [mock.call("scanall"), mock.call("stopscan")])
+
     def test_channel_set_and_validation(self):
         rc, _ = self.run_cmd("channel", "11")
         self.assertEqual(rc, 0)

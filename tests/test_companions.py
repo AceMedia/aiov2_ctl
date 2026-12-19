@@ -66,6 +66,13 @@ class DetectCompanionsTests(unittest.TestCase):
         self.assertEqual(found[0]["kind"], "possible-esp32")
         self.assertIn("(possible)", a.companions_summary_line(found))
 
+    def test_usb_serial_driver_port_directly_under_interface(self):
+        dev = make_device(self.base, "1-4", "10c4", "ea60")
+        iface = os.path.join(dev, "1-4:1.0")
+        os.makedirs(os.path.join(iface, "ttyUSB2"))
+        os.makedirs(os.path.join(iface, "ttyUSB2", "tty", "ttyUSB2"))
+        self.assertEqual(a.detect_companions()[0]["tty"], "/dev/ttyUSB2")
+
     def test_interfaces_are_ignored(self):
         # An interface directory must not be mistaken for a device.
         make_device(self.base, "1-2:1.0", "0483", "5740")
@@ -83,7 +90,7 @@ class DetectCompanionsTests(unittest.TestCase):
 class ShowCompanionsTests(unittest.TestCase):
     def test_hint_when_usb_rail_off(self):
         with mock.patch.object(a, "detect_companions", return_value=[]), \
-             mock.patch.object(a.GpioController, "get_gpio", return_value=False):
+             mock.patch.object(a.GpioController, "get_pin_state", return_value=(False, "pinctrl")):
             out = io.StringIO()
             with redirect_stdout(out):
                 self.assertEqual(a.show_companions(), 0)
