@@ -3713,10 +3713,10 @@ def probe_wifi_board(path, attempts=2):
         try:
             with MarauderSerial(path) as ser:
                 lines = ser.collect("info", idle=1.0, limit=4.0)
-        except MarauderError:
+        except (MarauderError, OSError):
             lines = []
         blob = " ".join(lines).lower()
-        if "marauder" in blob or "esp32" in blob:
+        if "marauder" in blob:
             return "present"
         if attempt + 1 < attempts:
             time.sleep(0.5)
@@ -3733,6 +3733,10 @@ def flipper_suggestions(status):
         if status.get("wifi_board") == "present":
             tips.append("The Wi-Fi dev board answers. Try: aiov2_ctl --marauder scan")
         return tips
+    if mode == "unknown":
+        return ["Neither the Flipper CLI nor Marauder answered. Check the USB connection, "
+                "close qFlipper, and press Back on the Flipper for the CLI. For Marauder, "
+                "check the board and USB-UART Bridge settings, then refresh status."]
     if status.get("sd_card") == "missing":
         tips.append("No SD card was found. Apps and captures need one.")
     apps = " ".join(a.lower() for a in status.get("apps", []))
@@ -3757,9 +3761,11 @@ def flipper_status(port=None, as_json=False):
     except FlipperError as exc:
         if "No CLI prompt" not in str(exc):
             raise
-        status = {"mode": "bridge", "device": {}, "battery": {}, "sd_card": "unknown",
+        board = probe_wifi_board(path)
+        status = {"mode": "bridge" if board == "present" else "unknown",
+                  "device": {}, "battery": {}, "sd_card": "unknown",
                   "apps": [], "declared_modules": list(declared),
-                  "wifi_board": probe_wifi_board(path)}
+                  "wifi_board": board}
     status["port"] = path
     status["suggestions"] = flipper_suggestions(status)
     if as_json:
@@ -3770,7 +3776,8 @@ def flipper_status(port=None, as_json=False):
     dev = status["device"]
     if dev:
         print(f"Firmware : {dev.get('firmware_version', 'n/a')} ({dev.get('firmware_origin_fork', 'n/a')})")
-    print(f"Mode     : {'USB-UART Bridge' if status['mode'] == 'bridge' else 'CLI'}")
+    mode = {"bridge": "USB-UART Bridge", "cli": "CLI", "unknown": "Unknown (no answer)"}
+    print(f"Mode     : {mode[status['mode']]}")
     if status["battery"].get("charge.level"):
         print(f"Battery  : {status['battery']['charge.level']}% ({status['battery'].get('charge.state', 'n/a')})")
     print(f"SD card  : {status['sd_card']}")

@@ -107,6 +107,29 @@ class StatusCommandTests(unittest.TestCase):
             self.assertEqual(a.flipper_command(["status"]), 1)
         self.assertIn("No Flipper found", out.getvalue())
 
+    def test_silent_cli_and_board_leave_mode_unknown(self):
+        from ops_agent.flipper import panel_lines
+        from ops_gui.flipper_panel import mode_note, usable
+        from ops_gui.flipper_session import home_status
+
+        out = io.StringIO()
+        with mock.patch.object(a, "_flipper_port", return_value="/dev/x"), \
+                mock.patch.object(a.FlipperCli, "open",
+                                  side_effect=a.FlipperError("No CLI prompt from the Flipper.")), \
+                mock.patch.object(a, "probe_wifi_board", return_value="not-detected"), \
+                mock.patch.object(a, "flipper_declared_modules", return_value=["wifi-devboard"]), \
+                redirect_stdout(out):
+            self.assertEqual(a.flipper_command(["status", "--json"]), 0)
+        status = json.loads(out.getvalue())
+        self.assertEqual(status["mode"], "unknown")
+        self.assertEqual(status["wifi_board"], "not-detected")
+        self.assertEqual(status["declared_modules"], ["wifi-devboard"])
+        self.assertIn("Neither", status["suggestions"][0])
+        self.assertIn("Mode     : Unknown (no answer)", panel_lines(status))
+        self.assertFalse(usable(status))
+        self.assertIn("No answer", mode_note(status))
+        self.assertEqual(home_status(status)["state"], "NO ANSWER")
+
 
 class ProbeRetryTests(unittest.TestCase):
     def fake(self, outputs):
@@ -145,6 +168,12 @@ class ProbeRetryTests(unittest.TestCase):
     def test_gives_up_after_the_attempts(self):
         self.assertEqual(self.run_probe([[], []]), "not-detected")
         self.assertEqual(self.run_probe([a.MarauderError("x"), a.MarauderError("x")]), "not-detected")
+
+    def test_generic_esp32_output_does_not_confirm_marauder(self):
+        self.assertEqual(self.run_probe([["ESP32 booting"], ["ESP32 ready"]]), "not-detected")
+
+    def test_disconnect_during_probe_is_retried(self):
+        self.assertEqual(self.run_probe([OSError("disconnected"), []]), "not-detected")
 
     def test_only_one_try_when_asked(self):
         self.assertEqual(self.run_probe([[]], attempts=1), "not-detected")

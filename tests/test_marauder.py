@@ -86,6 +86,24 @@ class MarauderCommandTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Marauder v1.20", out)
 
+    def test_flipper_board_scans_alongside_builtin_radios(self):
+        flipper = {"kind": "flipper", "tty": self.fake.path}
+        radio = {"name": "wlan0", "kind": "onboard", "driver": "brcmfmac", "up": True}
+        native = {"ssid": "HomeNet", "bssid": "aa:bb:cc:dd:ee:ff", "channel": 6,
+                  "freq_mhz": 2437, "signal_dbm": -65, "security": "WPA2", "radio": "wlan0"}
+        scan = a.scan_wifi_flipper
+        with mock.patch.object(a, "detect_companions", return_value=[flipper]), \
+                mock.patch.object(a, "detect_wifi_radios", return_value=[radio]), \
+                mock.patch.object(a, "scan_wifi_nmcli", return_value=([native], None)), \
+                mock.patch.object(a, "scan_wifi_flipper", side_effect=lambda: scan(seconds=1)):
+            data = a.collect_wifi_scan()
+        self.assertEqual([r["name"] for r in data["radios"]], ["wlan0", a.FLIPPER_RADIO])
+        self.assertEqual({n["radio"] for n in data["networks"]}, {"wlan0", a.FLIPPER_RADIO})
+        self.assertEqual(self.fake.received[0], "info")
+        self.assertIn("scanall", self.fake.received)
+        self.assertIn("stopscan", self.fake.received)
+        self.assertIn("list -a", self.fake.received)
+
     def test_scan_streams_logs_and_stops(self):
         rc, out = self.run_cmd("scan", "all", "--seconds", "1")
         self.assertEqual(rc, 0)

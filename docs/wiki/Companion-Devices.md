@@ -19,6 +19,7 @@ The ops console and app look for a LoRa radio on `ttyACM0`, `ttyUSB0`, `ttyACM1`
 
 ```bash
 aiov2_ctl --flipper info
+aiov2_ctl --flipper status [--json]
 aiov2_ctl --flipper ls [/ext]
 aiov2_ctl --flipper apps
 aiov2_ctl --flipper open <APP>
@@ -26,6 +27,7 @@ aiov2_ctl --flipper clock [set --yes]
 ```
 
 - `info` shows hardware, firmware and battery; `ls` lists files (the SD card by default); `apps` lists what can be launched; `open` starts one.
+- `status` also shows declared header modules, the Wi-Fi board detection and suggested next steps. Bridge mode is confirmed when Marauder answers. If neither the CLI nor Marauder answers, the mode is unknown.
 - `clock` prints the Flipper's clock beside this computer's local time. `clock set --yes` sets the Flipper's clock to this computer's local time and reads it again. Without `--yes` it changes nothing.
 - It talks to the Flipper's own serial command line with the Python standard library, so there is nothing extra to install.
 - Add `--port /dev/ttyACMx` to pick a port.

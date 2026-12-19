@@ -41,7 +41,7 @@ def panel_lines(status):
     dev = status.get("device") or {}
     if dev.get("firmware_version"):
         lines.append(f"Firmware : {dev['firmware_version']} ({dev.get('firmware_origin_fork', 'n/a')})")
-    mode = "USB-UART Bridge" if status.get("mode") == "bridge" else "CLI"
+    mode = {"bridge": "USB-UART Bridge", "cli": "CLI"}.get(status.get("mode"), "Unknown (no answer)")
     lines.append(f"Mode     : {mode}")
     bat = status.get("battery") or {}
     if bat.get("charge.level"):
