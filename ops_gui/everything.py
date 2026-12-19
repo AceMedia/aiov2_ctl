@@ -7,9 +7,10 @@ never switches a rail on and never starts a service: a source that is off is sho
 by itself if its rail comes on during the session, and drops out if it goes off. Stop only stops the scans this
 session started; a scan you had started by hand is left running.
 
-Everything here is passive. Nothing is sent. What is recorded is plain counts and readings, each stamped with the
+Everything here is passive. Nothing is sent. What is normally recorded is plain counts and readings, each stamped with the
 time and (with a GPS fix) where the uConsole was. It cannot say where anything else is, which way it is, whether
-a device is a person, or whether two addresses are the same device, and it does not try. "What changed together"
+a device is a person, or whether two addresses are the same device, and it does not try. The optional counter-surveillance sweep also records fresh address metadata for its private
+report. "What changed together"
 means two counts changed in the same minute, and nothing more.
 
 Aircraft are a count and nothing else: if the ADS-B receiver service (readsb) is already running, the number of
@@ -42,7 +43,7 @@ import shutil
 import threading
 import time
 
-from . import fieldlog, gps_track, position, recovery_bundle, walkmap
+from . import counter_sweep, fieldlog, gps_track, position, recovery_bundle, walkmap
 from .fieldlog import CAPTURE_DIR_CAP, FREE_RESERVE, within_budget
 
 SAMPLE_EVERY = 5.0                   # seconds between readings
@@ -1206,6 +1207,8 @@ def bookmark_records(session, samples, made, note="", seconds=BOOKMARK_SECONDS):
              "sources": dict((getattr(session, "start", None) or {}).get("sources") or {}),
              "bookmark": {"made": stamp(made), "seconds": seconds, "note": clean_note(note),
                           "from": os.path.basename(getattr(session, "path", None) or "")}}
+    if (getattr(session, "start", None) or {}).get("sweep"):
+        start["sweep"] = True
     events = sorted((e for e in getattr(session, "events", ()) or () if t0 <= e.get("ts", -1) <= t1),
                     key=lambda e: e["ts"])
     part = Session()
@@ -1623,7 +1626,15 @@ def build_page(win):
             self.mark.clicked.connect(self.bookmark)
             QShortcut(QKeySequence("Ctrl+B"), self, activated=self.bookmark,
                       context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            hl.addWidget(self.state)                             # own line: the button row leaves it no width
+            mode_row = QHBoxLayout()
+            mode_row.addWidget(self.state)
+            self.mode_pick = QComboBox()
+            self.mode_pick.addItem("Everything", False)
+            self.mode_pick.addItem("Counter-surveillance sweep", True)
+            self.mode_pick.currentIndexChanged.connect(lambda _=0: self.say(counter_sweep.GUIDE)
+                                                       if self.mode_pick.currentData() else self.say("Ready to record."))
+            mode_row.addWidget(self.mode_pick)
+            hl.addLayout(mode_row)
             row.addStretch(1)
             for w in (self.span_pick, self.pick, self.map_b, self.export, self.bundle, self.gpx, self.geojson, self.remove,
                       self.mark, self.go):
@@ -1696,6 +1707,7 @@ def build_page(win):
             self.remove.setEnabled(saved and not self.bundle_busy)
             self.remove.setText("Delete")
             self.pick.setEnabled(not (self.recording or self.starting or self.bundle_busy))
+            self.mode_pick.setEnabled(not (self.recording or self.starting or self.bundle_busy))
             self.go.setEnabled(not (self.starting or self.bundle_busy))
             self.go.setText("Stop" if self.recording else "Start")
 
@@ -1845,7 +1857,10 @@ def build_page(win):
             self.chart.scrub = None
             avail, running, notes = self.drive(now)
             states = source_states(avail, running, self.owned, True, self.procs[0])
-            self.put(start_record(now, states))
+            start = start_record(now, states)
+            if self.mode_pick.currentData():
+                start["sweep"] = True
+            self.put(start)
             for text in notes:
                 self.put(event(now, "source", text))
             self.prev_active = active_sources(avail, running)
@@ -1855,6 +1870,8 @@ def build_page(win):
                            sources=sorted(self.prev_active))
             self.say("Recording. Nothing is sent and no rail is switched. Stop ends the scans this session started "
                      "and leaves alone any that were already running.")
+            if self.session.start.get("sweep"):
+                self.say(counter_sweep.GUIDE)
             self.sync_buttons()
             self.timer.start(1000)
             self.sample(now, (avail, running))
@@ -1972,6 +1989,14 @@ def build_page(win):
             writer, watch, run = self.writer, self.watch, self.run
             sdr_metrics = radio.get("sdr", {}).get("data", {}).get("metrics", {})
 
+            sweep = None
+            if self.session.start.get("sweep"):
+                wifi = getattr(self.scan_page("wifi"), "last_snap", None) if "wifi" in active else None
+                bt_page = self.scan_page("bt") if "bt" in active else None
+                memory = getattr(bt_page, "memory", None)
+                sweep = counter_sweep.observe(now, wifi, getattr(bt_page, "last_snap", None), sdr_metrics,
+                                              memory.is_mine if memory else lambda _addr: False)
+
             def work():
                 rec, events, procs, air = None, [], None, None
                 try:
@@ -1989,6 +2014,8 @@ def build_page(win):
                     air = read_aircraft()
                     rec = build_sample(now, active, counts.get("wifi"), counts.get("bt"), tpv, sky, counts.get("mesh"),
                                        procs[0], power, temp, air, sdr_metrics, counts.get("mesh_positions"))
+                    if sweep is not None:
+                        rec["sweep"] = sweep
                     for e in events:
                         writer.write(e)
                     writer.write(rec, sync=True)
@@ -2040,6 +2067,8 @@ def build_page(win):
             self.redraw()
             lines = summary_lines(summarise(self.session), self.session.events) + [""] + \
                 together_lines(changed_together(self.session))
+            if (self.session.start or {}).get("sweep"):
+                lines = counter_sweep.report(self.session) + [""] + lines
             self.notes.setPlainText("\n".join(lines))
             self.load_walk()
 

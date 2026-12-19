@@ -152,6 +152,8 @@ Notable network events in Everything and event rows in private Sense recordings 
 coordinates when a recent valid fix is available. Coordinates stay blank while the rail is off or the fix
 is invalid or stale.
 
+**Counter-surveillance sweep.** Choose this mode above Start for a room or car check. Walk around, then move away and check again. With an already enabled SDR, visit the SDR tab and listen at the suggested frequencies for at least ten seconds each. Stop the Everything session to see a private report with camera-associated Wi-Fi makers, sustained observed frame counts, repeated Bluetooth addresses and relative RF measurements in the tuned windows. The report names missing coverage and keeps the reasons behind the hints when a session is reopened. Ordinary devices can meet these rules. A report cannot establish that a device is a camera or bug, or rule out a hidden device. The sweep records address metadata in addition to the usual session readings.
+
 **Bookmark** (or `Ctrl`+`B` on this tab) keeps the last five minutes of readings as a small saved session of its own, with a note if you want one. While recording, that is the five minutes up to now; for a saved session you have opened, the five minutes up to the moment picked on the chart, or up to its end. It takes no reading and starts nothing, and with no readings it saves nothing. A bookmark is private like a session, opens from the saved sessions like any other, and is never deleted by itself.
 
 **Portable recovery.** Open a saved session and choose **Bundle → Export recovery bundle** to save the original

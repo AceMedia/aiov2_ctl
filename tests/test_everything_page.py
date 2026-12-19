@@ -262,6 +262,21 @@ class PageTests(unittest.TestCase):
         with open(ev.files()[-1]) as f:
             return [json.loads(line) for line in f]
 
+    def test_sweep_mode_records_and_reopens_its_report(self):
+        p = self.page()
+        p.mode_pick.setCurrentIndex(1)
+        p.start()
+        self.assertTrue(p.session.start["sweep"])
+        self.assertFalse(p.mode_pick.isEnabled())
+        self.win.survey.last_snap = {"t": self.now + 5, "aps": [], "stations": []}
+        self.seconds(5)
+        self.assertEqual(p.session.samples[-1]["sweep"], {"wifi": []})
+        p.stop()
+        self.assertIn("Counter-surveillance sweep", p.notes.toPlainText())
+        p.show_loaded(ev.load(p.session.path))
+        self.assertIn("Sources with fresh observations: wifi", p.notes.toPlainText())
+        self.assertTrue(p.mode_pick.isEnabled())
+
     def test_start_begins_the_scans_whose_radios_are_there_and_stop_ends_them(self):
         p = self.page()
         p.go.clicked.emit()

@@ -641,6 +641,7 @@ def build_page(win, sense_network=None):
             if self.recovered:
                 self.log = recovered
             self.snapshot_at, self.station_labels = None, ()
+            self.last_snap = None
             self.ap_list, self.picked = [], ""        # the rows in the access point table, and the one picked
             self.sta_ids, self.probe_ids = [], []     # raw (address, network/asked) per device/probe row, for copying
             self.timer = QTimer(self)
@@ -860,6 +861,7 @@ def build_page(win, sense_network=None):
             if self.log.nets:                                    # a recovered walk still in memory: keep it safe
                 self.save_log()
             self.last_alert, self.log, self._reg_told = {}, WigleLog(), {}
+            self.last_snap = None
             self.recovered = False
             self.saved_at = self.checkpointed_at = time.time()
             self.timer.start(1000)
@@ -953,6 +955,7 @@ def build_page(win, sense_network=None):
                     if registry_recently_told(self._reg_told, event, now_reg):
                         win.notifier.add(*registry.describe(event))
             snap = snaps[-1]
+            self.last_snap = snap
             now = snap["t"]
             self.ap_list = ap_rows(snap, now)
             self.aps.blockSignals(True)        # a refill is not the user picking something else
